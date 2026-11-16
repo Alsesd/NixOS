@@ -9,6 +9,11 @@
     colors = config.lib.stylix.colors;
     fonts = config.stylix.fonts;
   in {
+    # Noctalia reads battery data from UPower and power profiles from
+    # power-profiles-daemon over D-Bus; without them the power tab is empty.
+    services.upower.enable = true;
+    services.power-profiles-daemon.enable = true;
+
     home-manager.users.${vars.username} = {
       imports = [
         inputs.wrapper-modules.homeModules.noctalia-shell
@@ -166,7 +171,7 @@
                     hideIfNotDetected = true;
                     id = "Battery";
                     showNoctaliaPerformance = false;
-                    showPowerProfiles = false;
+                    showPowerProfiles = true;
                     warningThreshold = 30;
                   }
                   {

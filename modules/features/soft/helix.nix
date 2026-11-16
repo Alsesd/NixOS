@@ -5,7 +5,8 @@
     ...
   }: {
     home-manager.users.${vars.username} = {
-      programs.helix = {
+      programs = {
+      helix = {
         enable = true;
         defaultEditor = false;
 
@@ -160,14 +161,14 @@
         };
       };
 
-      programs.lazygit.enable = true;
+      lazygit.enable = true;
 
-      programs.git = {
+      git = {
         enable = true;
 
         settings = {
           user.name = "Alsesd";
-          user.mail = "mr.alsesd@gmail.com";
+          user.email = "mr.alsesd@gmail.com";
 
           init.defaultBranch = "main";
 
@@ -210,7 +211,7 @@
         };
       };
 
-      programs.fish.shellAliases = {
+      fish.shellAliases = {
         lg = "lazygit";
         gs = "git st";
         gl = "git lg";
@@ -219,9 +220,10 @@
         hxkeys = "hx ~/.config/helix/KEYS.md";
       };
 
-      programs.fzf = {
+      fzf = {
         enable = true;
         enableFishIntegration = true;
+      };
       };
 
       # Thunar's terminal helper configuration.
@@ -292,11 +294,8 @@
         jq
 
         # Docker and configuration files
-        dockerfile-language-server-nodejs
+        dockerfile-language-server
         yaml-language-server
-
-        # Git UI
-        lazygit
       ];
     };
   };

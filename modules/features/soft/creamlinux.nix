@@ -1,11 +1,12 @@
-# modules/nixos/creamlinux.nix
-{...}: {
-  flake.nixosModules.creamlinux = {pkgs, ...}: let
-    unwrapped = import (pkgs.fetchFromGitHub {
-      owner = "Novattz";
-      repo = "creamlinux-installer";
-      rev = "main"; # replace with commit hash to pin
-    }) {inherit pkgs;};
+# modules/features/soft/creamlinux.nix
+{
+  flake.nixosModules.creamlinux = {
+    pkgs,
+    inputs,
+    ...
+  }: let
+    # Pinned through flake.lock (update with `nix flake update creamlinux-installer`)
+    unwrapped = import inputs.creamlinux-installer {inherit pkgs;};
 
     creamlinux = pkgs.symlinkJoin {
       name = "creamlinux-installer";

@@ -35,9 +35,18 @@
           ip-show = "curl ifconfig.me";
 
           my-system = "cd /home/${vars.username}/.config/nixos";
-          nixos-update = "cd /home/${vars.username}/.config/nixos && nix flake update && git add -A && git commit -m 'update' && nh os boot";
 
           docker-pyinstaller = "docker run -v \$PWD:/src/ cdrx/pyinstaller-windows pyinstaller --onefile";
+        };
+
+        functions.nixos-update = {
+          description = "Update flake inputs, build, then commit only flake.lock";
+          body = ''
+            set -l dir /home/${vars.username}/.config/nixos
+            nh os boot --update $dir
+            and git -C $dir add flake.lock
+            and git -C $dir commit -m "update flake.lock" -- flake.lock
+          '';
         };
 
         interactiveShellInit = ''

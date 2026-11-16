@@ -3,7 +3,7 @@
   inputs,
   ...
 }: {
-  flake.nixosModules.myMachineConfiguration = {pkgs, ...}: {
+  flake.nixosModules.myMachineConfiguration = _: {
     _module.args = {
       inherit inputs self;
     };
@@ -25,6 +25,8 @@
 
       # modules/features/hardware/
       cpu
+      bluetooth
+      intel-undervolt
       nvidia
 
       # modules/features/GUI/
@@ -48,6 +50,7 @@
       fish
 
       # modules/features/soft/
+      apps
       blip
       creamlinux
       helix
@@ -56,11 +59,6 @@
       thunar
       yazi
       zed
-
-      # inputs
-      inputs.stylix.nixosModules.stylix
-      inputs.home-manager.nixosModules.home-manager
-      inputs.noctalia-greeter.nixosModules.default
     ];
 
     nixpkgs.config.allowUnfree = true;

@@ -1,6 +1,7 @@
 _: let
   vars = {
     username = "alsesd";
+    timeZone = "Europe/Kyiv";
     wallpaper = "/home/alsesd/Pictures/NixWallBin.png";
 
     # System Defaults

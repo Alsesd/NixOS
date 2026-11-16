@@ -1,18 +1,34 @@
 {inputs, ...}: {
   config = {
-    systems = [
-      "x86_64-linux"
-      "x86_64-darwin"
-      "aarch64-linux"
-      "aarch64-darwin"
-    ];
-    perSystem = {system, ...}: {
+    systems = ["x86_64-linux"];
+
+    perSystem = {
+      system,
+      pkgs,
+      ...
+    }: {
       _module.args.pkgs = import inputs.nixpkgs {
         inherit system;
         config = {
           allowUnfree = true;
-          cudaSupport = true; # Uncomment if you also need CUDA support for packages
+          cudaSupport = true;
         };
+      };
+
+      # `nix fmt`
+      formatter = pkgs.alejandra;
+
+      # `nix flake check`
+      checks = {
+        statix = pkgs.runCommand "statix" {nativeBuildInputs = [pkgs.statix];} ''
+          cd ${inputs.self}
+          statix check .
+          touch $out
+        '';
+        deadnix = pkgs.runCommand "deadnix" {nativeBuildInputs = [pkgs.deadnix];} ''
+          deadnix --fail ${inputs.self}
+          touch $out
+        '';
       };
     };
   };

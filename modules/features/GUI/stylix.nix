@@ -1,5 +1,12 @@
 {
-  flake.nixosModules.stylix = {pkgs, ...}: {
+  flake.nixosModules.stylix = {
+    pkgs,
+    vars,
+    inputs,
+    ...
+  }: {
+    imports = [inputs.stylix.nixosModules.stylix];
+
     environment.systemPackages = with pkgs; [
       papirus-icon-theme
       base16-schemes
@@ -73,5 +80,8 @@
     };
 
     programs.dconf.enable = true;
+
+    # Rofi is not used; its stylix target triggers a renamed-option warning
+    home-manager.users.${vars.username}.stylix.targets.rofi.enable = false;
   };
 }

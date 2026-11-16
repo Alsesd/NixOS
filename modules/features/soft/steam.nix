@@ -6,5 +6,8 @@
       dedicatedServer.openFirewall = false;
       gamescopeSession.enable = true;
     };
+
+    # Proper gamemode daemon (replaces the bare `gamemode` package)
+    programs.gamemode.enable = true;
   };
 }

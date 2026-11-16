@@ -12,7 +12,6 @@ _: {
         ];
         fallback = true;
         download-buffer-size = 134217728;
-        auto-optimise-store = true;
         substituters = [
           "https://cache.nixos.org/"
           "https://nix-community.cachix.org"
