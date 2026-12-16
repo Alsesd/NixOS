@@ -17,6 +17,7 @@
 
     stylix = {
       enable = true;
+      polarity = "dark";
 
       homeManagerIntegration = {
         autoImport = true;

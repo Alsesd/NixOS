@@ -45,9 +45,6 @@
       config.stylix.fonts.monospace.package
     ];
 
-    security = {
-      polkit.enable = true;
-      pam.services.greetd.enableGnomeKeyring = true;
-    };
+    security.pam.services.greetd.enableGnomeKeyring = true;
   };
 }

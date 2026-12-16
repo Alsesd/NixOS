@@ -81,8 +81,8 @@
 
           theme = {
             mode = "dark";
-            light = "One Light";
-            dark = "Gruvbox Dark Hard";
+            light = "Gruvbox Stylix Dark";
+            dark = "Gruvbox Stylix Dark";
           };
 
           base_keymap = "VSCode";

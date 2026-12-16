@@ -1,13 +1,36 @@
 _: {
   flake.nixosModules.niri = {
+    inputs,
     pkgs,
     vars,
+    config,
     ...
-  }: {
-    programs.niri.enable = true;
+  }: let
+    colors = config.lib.stylix.colors;
+    # niri source comes from the niri-flake input (see `inputs.niri` in flake.nix).
+    #
+    # niri-flake's own package no longer evaluates against current nixpkgs (it
+    # requests the removed `libdisplay-info_0_2`), so build niri-unstable from the
+    # nixpkgs derivation instead, swapping in the source pinned by niri-flake.
+    niriSrc = inputs.niri.inputs.niri-unstable;
+    niriPackage = pkgs.niri.overrideAttrs (_: {
+      version = "unstable-${niriSrc.shortRev}";
+      src = niriSrc;
+      cargoDeps = pkgs.rustPlatform.importCargoLock {
+        lockFile = "${niriSrc}/Cargo.lock";
+        allowBuiltinFetchGit = true;
+      };
+      cargoHash = null;
+      doCheck = false;
+      doInstallCheck = false;
+    });
+  in {
+    programs.niri = {
+      enable = true;
+      package = niriPackage;
+    };
     programs.xwayland.enable = true;
     xdg.autostart.enable = true;
-    services.displayManager.sessionPackages = [pkgs.niri];
 
     xdg.portal = {
       enable = true;
@@ -47,8 +70,6 @@ _: {
         ELECTRON_OZONE_PLATFORM_HINT = "auto";
         MOZ_ENABLE_WAYLAND = "1";
         QT_QPA_PLATFORM = "wayland;xcb";
-        CLUTTER_BACKEND = "wayland";
-        WLR_RENDERER = "vulkan";
 
         # --- Desktop Identity ---
         XDG_CURRENT_DESKTOP = "niri";
@@ -58,15 +79,9 @@ _: {
 
     home-manager.users.${vars.username} = {
       home.packages = with pkgs; [
-        file-roller
-
         swayimg
         mako
         libnotify
-
-        thunar
-        thunar-volman
-        thunar-archive-plugin
       ];
 
       xdg.configFile."niri/config.kdl".text = ''
@@ -163,11 +178,11 @@ _: {
                     width 4
 
 
-                    inactive-color "#505050"
+                    inactive-color "#${colors.base02}"
 
-                    active-gradient from="#b8bb26" to="#8ec07c" angle=135
+                    active-gradient from="#${colors.base0B}" to="#${colors.base0C}" angle=135
 
-                    inactive-gradient from="#505050" to="#808080" angle=45 relative-to="workspace-view"
+                    inactive-gradient from="#${colors.base02}" to="#${colors.base03}" angle=45 relative-to="workspace-view"
                 }
 
 
@@ -247,8 +262,6 @@ _: {
             spawn-at-startup "noctalia"
             spawn-at-startup "set-wallpapers"
             spawn-at-startup "xwayland-satellite" ":0"
-            spawn-at-startup "jamesdsp" "-t"
-            spawn-sh-at-startup "sleep 1 && noisetorch -i"
 
             // To run a shell command (with variables, pipes, etc.), use spawn-sh-at-startup:
             // spawn-sh-at-startup "qs -c ~/source/qs/MyAwesomeShell"
@@ -290,8 +303,20 @@ _: {
 
 
 
+            // ───────────────────────── Window rules ─────────────────────────
+            // Rules apply top to bottom; later rules override earlier ones.
+            // No catch-all "open-floating false": niri floats real dialogs
+            // (parent + fixed size) automatically, and that must stay on.
+
+            // ── Global look ──
             window-rule {
-                match app-id="steam"
+                geometry-corner-radius 12
+                clip-to-geometry true
+            }
+
+            // ── Big apps start maximized ──
+            window-rule {
+                match app-id="steam" title="^Steam$"
                 match app-id=r#"^zen.*$"#
                 match app-id="dev.zed.Zed"
                 match app-id="kitty"
@@ -299,6 +324,7 @@ _: {
                 open-maximized true
             }
 
+            // ── Games: fullscreen + VRR ──
             window-rule {
                 match app-id=r#"^steam_app_.*$"#
                 match app-id=r#"^gamescope.*$"#
@@ -306,33 +332,126 @@ _: {
                 variable-refresh-rate true
             }
 
-            window-rule {
-            open-floating false
-            }
-
+            // ── Utility apps: medium centered floating panel ──
             window-rule {
                 match app-id="jamesdsp"
-                match app-id="noisetorch"
                 match app-id="org.pulseaudio.pavucontrol"
                 match app-id="com.saivert.pwvucontrol"
+                match app-id="nm-connection-editor"
+                match app-id="nwg-look"
+                match app-id="org.gnome.Calculator"
+                match app-id="qalculate-gtk"
+                match app-id="swayimg"
+                open-floating true
+                default-column-width { fixed 820; }
+                default-window-height { fixed 560; }
+            }
+
+            // ── Dialogs by title (all apps): rename, properties, confirm, errors ──
+            window-rule {
+                match title=r#"(?i)^(confirm|rename|properties|attention|error|warning|question|authenticate|authentication required|preferences|about)\b"#
+                match title=r#"(?i)\b(properties|preferences)$"#
+                exclude app-id=r#"^(zen.*|firefox.*|chromium.*|kitty|dev\.zed\.Zed|antigravity.*|discord|steam)$"#
                 open-floating true
             }
 
+            // ── File pickers (GTK portal / app-native) ──
+            window-rule {
+                match app-id=r#"^xdg-desktop-portal-(gtk|gnome|kde)$"#
+                match title=r#"(?i)^(open|save|save as|select|choose|upload|export|import)( (file|files|folder|image|as).*)?$"#
+                exclude app-id=r#"^(zen.*|firefox.*|chromium.*|kitty|dev\.zed\.Zed|antigravity.*|discord|steam)$"#
+                open-floating true
+                default-column-width { fixed 1100; }
+                default-window-height { fixed 700; }
+            }
+
+            // ── Polkit agents: centered, always focused ──
+            window-rule {
+                match app-id=r#"(?i)polkit"#
+                open-floating true
+                open-focused true
+            }
+
+            // ── File operations (copy / move / delete / extract progress) ──
+            // Toast-style: bottom-right corner, doesn't steal focus.
+            window-rule {
+                match app-id=r#"(?i)^thunar$"# title=r#"(?i)^(file operation progress|copying|moving|deleting|transferring|linking|trashing).*"#
+                match app-id="org.gnome.FileRoller" title=r#"(?i)^(extracting|compressing|adding|deleting|loading).*"#
+                match title=r#"(?i)^(copying|moving|transferring) .*(files?|items?|\d+%).*"#
+                exclude app-id=r#"^(zen.*|firefox.*|chromium.*|kitty|dev\.zed\.Zed|antigravity.*|discord|steam)$"#
+                open-floating true
+                open-focused false
+                default-column-width { fixed 460; }
+                default-floating-position x=24 y=24 relative-to="bottom-right"
+            }
+            // Thunar "replace file?" etc. stay centered and focused.
+            window-rule {
+                match app-id=r#"(?i)^thunar$"# title=r#"(?i)^(confirm|replace|file conflict).*"#
+                open-floating true
+                open-focused true
+            }
+
+            // ── Blip: main window tiles, every other Blip window floats ──
+            // (transfer requests, send progress, settings, pairing...)
+            window-rule {
+                match app-id=r#"^(MainKt|net\.blip\.Blip|[Bb]lip.*)$"#
+                exclude title=r#"^(Blip|BlipNet)$"#
+                open-floating true
+                open-focused true
+            }
+
+            // ── Steam auxiliary windows ──
+            window-rule {
+                match app-id="steam" title=r#"^(Friends List|Steam Settings|Special Offers|Screenshot Manager|Sign in to Steam|Steam Guard.*|Steam - News.*|Install - .*|Uninstall - .*|.* - Properties|Launching.*|Updating.*)$"#
+                match app-id="steam" title=r#"^notificationtoasts_.*$"#
+                open-floating true
+                open-maximized false
+            }
+            window-rule {
+                match app-id="steam" title=r#"^notificationtoasts_.*$"#
+                open-focused false
+                default-floating-position x=24 y=24 relative-to="bottom-right"
+            }
+
+            // ── Splash / updater squares that used to get stuck in the row ──
+            window-rule {
+                match app-id="discord" title=r#"^Discord Updater$"#
+                match title=r#"(?i)^(splash|updater)$"#
+                open-floating true
+                open-focused false
+            }
+
+            // ── Picture-in-Picture: small, bottom-right, unfocused ──
+            window-rule {
+                match title=r#"^Picture[- ]in[- ][Pp]icture$"#
+                open-floating true
+                open-focused false
+                default-column-width { fixed 480; }
+                default-window-height { fixed 270; }
+                default-floating-position x=32 y=32 relative-to="bottom-right"
+            }
+
+            // ── Floating look: soft shadow + accent ring so popups stand out ──
+            window-rule {
+                match is-floating=true
+                shadow {
+                    on
+                    softness 40
+                    spread 4
+                    offset x=0 y=10
+                    color "#00000080"
+                }
+                focus-ring {
+                    width 3
+                    active-gradient from="#${colors.base0D}" to="#${colors.base0E}" angle=135
+                }
+            }
+
             // Example: block out two password managers from screen capture.
-            // (This example rule is commented out with a "/-" in front.)
             /-window-rule {
                 match app-id=r#"^org\.keepassxc\.KeePassXC$"#
                 match app-id=r#"^org\.gnome\.World\.Secrets$"#
-
                 block-out-from "screen-capture"
-
-                // Use this instead if you want them visible on third-party screenshot tools.
-                // block-out-from "screencast"
-            }
-
-            window-rule {
-                geometry-corner-radius 12
-                clip-to-geometry true
             }
 
             binds {
@@ -568,5 +687,5 @@ _: {
                 Mod+Shift+P { power-off-monitors; }
             }'';
     };
-  }; # <--- flake.nixosModules ENDS HERE
+  };
 }

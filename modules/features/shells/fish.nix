@@ -1,9 +1,16 @@
 {
   flake.nixosModules.fish = {
+    lib,
     pkgs,
     vars,
     ...
-  }: {
+  }: let
+    # Single-quote a string for fish (backslash and single quote are the only escapes inside them).
+    fishQuote = s: "'" + lib.replaceStrings ["\\" "'"] ["\\\\" "\\'"] s + "'";
+    tideSettings = lib.concatLines (lib.mapAttrsToList
+      (name: values: "set -g ${name} ${lib.concatMapStringsSep " " fishQuote values}")
+      (import ./_tide-settings.nix));
+  in {
     # System-level fish enabling: registers fish in /etc/shells, sets up completions
     programs.fish.enable = true;
 
@@ -48,6 +55,10 @@
             and git -C $dir commit -m "update flake.lock" -- flake.lock
           '';
         };
+
+        # Tide prompt config as globals (declarative; replaces the universal vars `tide configure` writes).
+        # shellInit also runs in tide's non-interactive background renderer, which needs these too.
+        shellInit = tideSettings;
 
         interactiveShellInit = ''
           # Disable default welcome greeting
