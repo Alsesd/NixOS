@@ -104,7 +104,7 @@ _: {
     # user half: build the ref in its own worktree, then hand the program to legkyi-beta-start
     up = pkgs.writeShellApplication {
       name = "legkyi-beta-up";
-      runtimeInputs = with pkgs; [go nodejs_22 git openssh bash coreutils gnugrep];
+      runtimeInputs = with pkgs; [go nodejs_22 curl git openssh bash coreutils gnugrep gnused]; # what scripts/build.sh needs (as legkyi-deploy)
       text = ''
         src=${lib.escapeShellArg prod.sourceDir}
         ref=beta/order-desk
