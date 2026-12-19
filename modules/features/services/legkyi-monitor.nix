@@ -598,97 +598,98 @@ _: {
       StateDirectoryMode = "0700";
     };
   in {
-    environment.systemPackages = [health status payments];
-
-    services.telegram-notify.botUnits = ["legkyi-bot.service"];
-
-    systemd = {
-      services = {
-        legkyi-bot = {
-          description = "Легкий звіт Telegram bot (on-demand status, health and error logs)";
-          # part of the app (legkyi.target) but not bound to legkyi.service: it must keep answering when the app is down
-          wantedBy = ["legkyi.target"];
-          partOf = ["legkyi.target"];
-          wants = ["network-online.target"];
-          after = ["network-online.target" "legkyi.service"];
-          onFailure = ["notify-failure@%n.service"];
-          environment.LANG = "C.UTF-8";
-          startLimitIntervalSec = 0;
-          serviceConfig =
-            sandbox
-            // {
-              Type = "notify";
-              NotifyAccess = "all"; # pings come from systemd-notify, a child of the script
-              WatchdogSec = "3min";
-              TimeoutStartSec = "2min";
-              ExecStart = lib.getExe bot;
-              Restart = "always";
-              RestartSec = "10s";
-            };
-        };
-        legkyi-monitor = {
-          description = "Легкий звіт health checks";
-          partOf = ["legkyi.target"];
-          after = ["network-online.target"];
-          wants = ["network-online.target"];
-          onFailure = ["notify-failure@%n.service"];
-          serviceConfig =
-            sandbox
-            // {
-              Type = "oneshot";
-              ExecStart = lib.getExe health;
-              TimeoutStartSec = "3min";
-            };
-        };
-        legkyi-daily-report = {
-          description = "Легкий звіт daily status report";
-          partOf = ["legkyi.target"];
-          after = ["network-online.target"];
-          wants = ["network-online.target"];
-          onFailure = ["notify-failure@%n.service"];
-          script = "{ ${lib.getExe status}; echo; ${lib.getExe payments}; } | ${notify} -s";
-          serviceConfig = sandbox // {Type = "oneshot";};
-        };
-        legkyi-payments = {
-          description = "Легкий звіт payments: refresh the whois and R2 figures, send due-date reminders";
-          partOf = ["legkyi.target"];
-          after = ["network-online.target"];
-          wants = ["network-online.target"];
-          onFailure = ["notify-failure@%n.service"];
-          script = "${lib.getExe payments} refresh || true; ${lib.getExe payments} remind";
-          serviceConfig =
-            sandbox
-            // {
-              Type = "oneshot";
-              TimeoutStartSec = "5min";
-            };
-        };
-      };
-
-      timers = {
-        legkyi-monitor = {
-          wantedBy = ["legkyi.target"];
-          partOf = ["legkyi.target"];
-          timerConfig = {
-            OnBootSec = "3min";
-            OnUnitInactiveSec = "1min";
-            AccuracySec = "10s";
+    options.my.legkyi-monitor.enable = lib.mkEnableOption "Legkyi health checks and Telegram alerts";
+    config = lib.mkIf config.my.legkyi-monitor.enable {
+      environment.systemPackages = [health status payments];
+      services.telegram-notify.botUnits = ["legkyi-bot.service"];
+      systemd = {
+        services = {
+          legkyi-bot = {
+            description = "Легкий звіт Telegram bot (on-demand status, health and error logs)";
+            # part of the app (legkyi.target) but not bound to legkyi.service: it must keep answering when the app is down
+            wantedBy = ["legkyi.target"];
+            partOf = ["legkyi.target"];
+            wants = ["network-online.target"];
+            after = ["network-online.target" "legkyi.service"];
+            onFailure = ["notify-failure@%n.service"];
+            environment.LANG = "C.UTF-8";
+            startLimitIntervalSec = 0;
+            serviceConfig =
+              sandbox
+              // {
+                Type = "notify";
+                NotifyAccess = "all"; # pings come from systemd-notify, a child of the script
+                WatchdogSec = "3min";
+                TimeoutStartSec = "2min";
+                ExecStart = lib.getExe bot;
+                Restart = "always";
+                RestartSec = "10s";
+              };
+          };
+          legkyi-monitor = {
+            description = "Легкий звіт health checks";
+            partOf = ["legkyi.target"];
+            after = ["network-online.target"];
+            wants = ["network-online.target"];
+            onFailure = ["notify-failure@%n.service"];
+            serviceConfig =
+              sandbox
+              // {
+                Type = "oneshot";
+                ExecStart = lib.getExe health;
+                TimeoutStartSec = "3min";
+              };
+          };
+          legkyi-daily-report = {
+            description = "Легкий звіт daily status report";
+            partOf = ["legkyi.target"];
+            after = ["network-online.target"];
+            wants = ["network-online.target"];
+            onFailure = ["notify-failure@%n.service"];
+            script = "{ ${lib.getExe status}; echo; ${lib.getExe payments}; } | ${notify} -s";
+            serviceConfig = sandbox // {Type = "oneshot";};
+          };
+          legkyi-payments = {
+            description = "Легкий звіт payments: refresh the whois and R2 figures, send due-date reminders";
+            partOf = ["legkyi.target"];
+            after = ["network-online.target"];
+            wants = ["network-online.target"];
+            onFailure = ["notify-failure@%n.service"];
+            script = "${lib.getExe payments} refresh || true; ${lib.getExe payments} remind";
+            serviceConfig =
+              sandbox
+              // {
+                Type = "oneshot";
+                TimeoutStartSec = "5min";
+              };
           };
         };
-        legkyi-daily-report = {
-          wantedBy = ["legkyi.target"];
-          partOf = ["legkyi.target"];
-          timerConfig = {
-            OnCalendar = "*-*-* 09:00:00";
-            Persistent = true;
+
+        timers = {
+          legkyi-monitor = {
+            wantedBy = ["legkyi.target"];
+            partOf = ["legkyi.target"];
+            timerConfig = {
+              OnBootSec = "3min";
+              OnUnitInactiveSec = "1min";
+              AccuracySec = "10s";
+            };
           };
-        };
-        legkyi-payments = {
-          wantedBy = ["legkyi.target"];
-          partOf = ["legkyi.target"];
-          timerConfig = {
-            OnCalendar = "*-*-* 08:50:00"; # before the 09:00 report, which includes the summary
-            Persistent = true;
+          legkyi-daily-report = {
+            wantedBy = ["legkyi.target"];
+            partOf = ["legkyi.target"];
+            timerConfig = {
+              OnCalendar = "*-*-* 09:00:00";
+              Persistent = true;
+            };
+          };
+          legkyi-payments = {
+            wantedBy = ["legkyi.target"];
+            partOf = ["legkyi.target"];
+            timerConfig = {
+              OnCalendar = "*-*-* 08:50:00"; # before the 09:00 report, which includes the summary
+              Persistent = true;
+            };
           };
         };
       };

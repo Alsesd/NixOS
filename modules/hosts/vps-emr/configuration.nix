@@ -6,42 +6,20 @@
     ipv4Gateway = "77.216.128.1"; # Contabo panel
   };
 in {
-  flake.nixosModules.vpsEmrConfiguration = {
+  flake.nixosModules.host-vps-emr = {
     pkgs,
     vars,
     ...
   }: {
-    imports = with self.nixosModules; [
-      # modules/
-      user
+    imports = with self.nixosModules; [host-vps-emr-hardware host-vps-emr-disko];
 
-      # modules/hosts/vps-emr/
-      vpsEmrHardware
-      vpsEmrDisko
-
-      # modules/features/
-      # (explicit path: inside `with`, a bare `vars` would resolve to this module's `vars` argument)
-      self.nixosModules.vars
-
-      # modules/features/system/
-      nix
-      flake-checkout # ~/.config/nixos
-      remote-builders
-      server-hardening
-
-      # modules/features/services/
-      tailscale
-      telegram-notify
-      legkyi
-      legkyi-monitor
-      legkyi-backup
-
-      # modules/features/shells/
-      fish
-
-      # modules/features/soft/
-      claude-code
-    ];
+    # roles (inventory.nix): base, server. Host-only switches:
+    my = {
+      legkyi.enable = true;
+      legkyi-monitor.enable = true;
+      legkyi-backup.enable = true;
+      remote-builders.auto = true; # offload to desktop/laptop, build here only if both are offline
+    };
 
     nixpkgs.config.allowUnfree = true;
 
@@ -53,7 +31,6 @@ in {
 
     # ---------------------------------------------------------------- network
     networking = {
-      hostName = "vps-emr";
       useNetworkd = true;
       useDHCP = false;
       nameservers = ["1.1.1.1" "9.9.9.9"];
@@ -132,7 +109,6 @@ in {
     # -------------------------------------------------------------------- nix
     # Builds are offloaded to the desktop/laptop builders (remote-builders module);
     # if they are offline, Nix builds locally. /root/.ssh/nixremote is generated on the server.
-    nixRemoteBuilders.auto = true; # offload to desktop/laptop, build here only if both are offline
     nix = {
       settings.trusted-users = ["root" "@wheel"];
       gc = {

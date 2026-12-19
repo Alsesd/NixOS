@@ -239,7 +239,8 @@ _: {
       '';
     };
   in {
-    config = {
+    options.my.legkyi-backup.enable = lib.mkEnableOption "hourly restic backup of Legkyi to R2";
+    config = lib.mkIf config.my.legkyi-backup.enable {
       environment.systemPackages = [stage setup snapshots fetch restore];
 
       systemd = {

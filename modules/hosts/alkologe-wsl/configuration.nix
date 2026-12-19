@@ -8,48 +8,17 @@
 # Tailscale (Windows client "alkologe", 100.92.252.123), so no tailscale service runs here.
 # Inbound 2222 (builder/deploy sshd) is allowed by a Windows Hyper-V firewall rule for the tailnet only.
 # Docker is deliberately not configured here.
-{
-  self,
-  inputs,
-  ...
-}: {
-  flake.nixosModules.alkologeWslConfiguration = {
+{inputs, ...}: {
+  flake.nixosModules.host-alkologe-wsl = {
     pkgs,
     vars,
     ...
   }: {
-    imports = with self.nixosModules; [
+    imports = [
       inputs.nixos-wsl.nixosModules.default
       inputs.nix-index-database.nixosModules.nix-index
-
-      # modules/
-      user
-
-      # modules/features/
-      # (explicit path: inside `with`, a bare `vars` would resolve to this module's `vars` argument)
-      self.nixosModules.vars
-
-      # modules/features/system/
-      nix
-      nh
-      flake-checkout # ~/.config/nixos
-      nix-builder
-      remote-builders
-
-      # modules/features/GUI/
-      stylix # theme + fonts for Zed (same as the desktop)
-
-      # modules/features/services/
-      fleet
-
-      # modules/features/shells/
-      fish
-
-      # modules/features/soft/
-      claude-code
-      git
-      zed # Linux Zed, shown on the Windows desktop through WSLg
     ];
+    # roles (inventory.nix): base, workstation. No host-only switches.
 
     wsl = {
       enable = true;
@@ -58,8 +27,6 @@
       interop.includePath = false; # keep Windows' PATH out of the Linux shell (see aliases below)
     };
 
-    networking.hostName = "alkologe-wsl";
-    nixpkgs.hostPlatform = "x86_64-linux";
     nixpkgs.config.allowUnfree = true;
 
     # Lets the Zed installed on Windows run its downloaded remote server here

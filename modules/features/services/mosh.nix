@@ -1,5 +1,12 @@
 _: {
   flake.nixosModules.mosh = {
-    programs.mosh.enable = true;
+    config,
+    lib,
+    ...
+  }: {
+    options.my.mosh.enable = lib.mkEnableOption "mosh server";
+    config = lib.mkIf config.my.mosh.enable {
+      programs.mosh.enable = true;
+    };
   };
 }

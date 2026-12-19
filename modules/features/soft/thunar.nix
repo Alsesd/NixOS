@@ -3,6 +3,7 @@
     pkgs,
     lib,
     vars,
+    config,
     ...
   }: let
     phone = vars.blipPhone.name;
@@ -56,97 +57,97 @@
       ${lib.concatMapStrings (t: "	<${t}/>\n") a.types}</action>
     '';
   in {
-    # ============================================================================
-    # FILE MANAGER & SERVICES
-    # ============================================================================
-    programs.thunar = {
-      enable = true;
-      plugins = with pkgs; [
-        thunar-archive-plugin # Extract here / Compress… via file-roller
-        thunar-volman
-      ];
-    };
-
-    services.gvfs.enable = true; # Trash, mounting (flash drives, phones, network)
-    services.tumbler.enable = true; # Thumbnail generation
-
-    # WebP thumbnails/previews in GTK apps (Thunar, file-roller, pickers).
-    programs.gdk-pixbuf.modulePackages = [pkgs.webp-pixbuf-loader];
-
-    # Defaults point at apps that are actually installed (evince/eog/gedit
-    # were referenced before but never installed, so "Open" failed).
-    xdg.mime = {
-      enable = true;
-      defaultApplications = let
-        images = "swayimg.desktop";
-        video = "vlc.desktop";
-        archive = "org.gnome.FileRoller.desktop";
-        editor = "dev.zed.Zed.desktop";
-      in {
-        "inode/directory" = ["thunar.desktop"];
-        "x-scheme-handler/file" = ["thunar.desktop"];
-
-        "application/pdf" = ["zen-twilight.desktop"];
-
-        "text/plain" = [editor];
-        "text/markdown" = [editor];
-        "application/json" = [editor];
-        "application/x-shellscript" = [editor];
-
-        "image/jpeg" = [images];
-        "image/png" = [images];
-        "image/gif" = [images];
-        "image/webp" = [images];
-        "image/bmp" = [images];
-        "image/svg+xml" = [images];
-        "image/avif" = [images];
-
-        "video/mp4" = [video];
-        "video/x-matroska" = [video];
-        "video/webm" = [video];
-        "video/quicktime" = [video];
-        "audio/mpeg" = [video];
-        "audio/flac" = [video];
-        "audio/ogg" = [video];
-        "audio/mp4" = [video];
-        "audio/x-wav" = [video];
-
-        "application/zip" = [archive];
-        "application/x-7z-compressed" = [archive];
-        "application/x-rar" = [archive];
-        "application/vnd.rar" = [archive];
-        "application/x-tar" = [archive];
-        "application/x-compressed-tar" = [archive];
-        "application/x-xz-compressed-tar" = [archive];
-        "application/x-zstd-compressed-tar" = [archive];
-        "application/gzip" = [archive];
+    options.my.thunar.enable = lib.mkEnableOption "Thunar file manager and custom actions";
+    config = lib.mkIf config.my.thunar.enable {
+      # ============================================================================
+      # FILE MANAGER & SERVICES
+      # ============================================================================
+      programs.thunar = {
+        enable = true;
+        plugins = with pkgs; [
+          thunar-archive-plugin # Extract here / Compress… via file-roller
+          thunar-volman
+        ];
       };
-    };
+      services.gvfs.enable = true;
+      # Trash, mounting (flash drives, phones, network)
+      services.tumbler.enable = true;
+      # Thumbnail generation
+      # WebP thumbnails/previews in GTK apps (Thunar, file-roller, pickers).
+      programs.gdk-pixbuf.modulePackages = [pkgs.webp-pixbuf-loader];
+      # Defaults point at apps that are actually installed (evince/eog/gedit
+      # were referenced before but never installed, so "Open" failed).
+      xdg.mime = {
+        enable = true;
+        defaultApplications = let
+          images = "swayimg.desktop";
+          video = "vlc.desktop";
+          archive = "org.gnome.FileRoller.desktop";
+          editor = "dev.zed.Zed.desktop";
+        in {
+          "inode/directory" = ["thunar.desktop"];
+          "x-scheme-handler/file" = ["thunar.desktop"];
 
-    environment = {
-      systemPackages = with pkgs; [
-        (writeShellScriptBin "xdg-file-manager" ''
-          exec ${thunar}/bin/thunar "$@"
-        '')
-        file-roller # archive backend for thunar-archive-plugin
-        ffmpegthumbnailer # video thumbnails (tumbler picks it up)
-        wl-clipboard # "Copy Path" action
-      ];
+          "application/pdf" = ["zen-twilight.desktop"];
 
-      sessionVariables = {
-        DEFAULT_FILE_MANAGER = vars.fileManager;
-        FILE_MANAGER = vars.fileManager;
+          "text/plain" = [editor];
+          "text/markdown" = [editor];
+          "application/json" = [editor];
+          "application/x-shellscript" = [editor];
+
+          "image/jpeg" = [images];
+          "image/png" = [images];
+          "image/gif" = [images];
+          "image/webp" = [images];
+          "image/bmp" = [images];
+          "image/svg+xml" = [images];
+          "image/avif" = [images];
+
+          "video/mp4" = [video];
+          "video/x-matroska" = [video];
+          "video/webm" = [video];
+          "video/quicktime" = [video];
+          "audio/mpeg" = [video];
+          "audio/flac" = [video];
+          "audio/ogg" = [video];
+          "audio/mp4" = [video];
+          "audio/x-wav" = [video];
+
+          "application/zip" = [archive];
+          "application/x-7z-compressed" = [archive];
+          "application/x-rar" = [archive];
+          "application/vnd.rar" = [archive];
+          "application/x-tar" = [archive];
+          "application/x-compressed-tar" = [archive];
+          "application/x-xz-compressed-tar" = [archive];
+          "application/x-zstd-compressed-tar" = [archive];
+          "application/gzip" = [archive];
+        };
       };
-    };
+      environment = {
+        systemPackages = with pkgs; [
+          (writeShellScriptBin "xdg-file-manager" ''
+            exec ${thunar}/bin/thunar "$@"
+          '')
+          file-roller # archive backend for thunar-archive-plugin
+          ffmpegthumbnailer # video thumbnails (tumbler picks it up)
+          wl-clipboard # "Copy Path" action
+        ];
 
-    home-manager.users.${vars.username} = {
-      xdg.configFile."Thunar/uca.xml" = {
-        force = true;
-        text = ''
-          <?xml version="1.0" encoding="UTF-8"?>
-          <actions>
-          ${lib.concatMapStrings ucaAction actions}</actions>
-        '';
+        sessionVariables = {
+          DEFAULT_FILE_MANAGER = vars.fileManager;
+          FILE_MANAGER = vars.fileManager;
+        };
+      };
+      home-manager.users.${vars.username} = {
+        xdg.configFile."Thunar/uca.xml" = {
+          force = true;
+          text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <actions>
+            ${lib.concatMapStrings ucaAction actions}</actions>
+          '';
+        };
       };
     };
   };

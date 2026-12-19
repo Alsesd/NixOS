@@ -1,5 +1,5 @@
 {inputs, ...}: {
-  flake.nixosModules.vpsEmrDisko = {
+  flake.nixosModules.host-vps-emr-disko = {
     imports = [inputs.disko.nixosModules.disko];
 
     disko.devices.disk.main = {

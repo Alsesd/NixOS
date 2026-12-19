@@ -379,8 +379,8 @@ _: {
         description = "Local port; the server only listens on 127.0.0.1, the public way in is the Cloudflare Tunnel.";
       };
     };
-
-    config = {
+    options.my.legkyi.enable = lib.mkEnableOption "Legkyi (EasyMourningReport) service and deploy tooling";
+    config = lib.mkIf config.my.legkyi.enable {
       # Telegram alert credentials live in the app's .env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
       services.telegram-notify.envFile = lib.mkDefault "${dir}/.env";
 

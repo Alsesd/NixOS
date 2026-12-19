@@ -3,10 +3,10 @@
 #   nix-builder      this host serves builds: user `nixremote` over its own sshd on 2222
 #                    (Tailscale SSH owns port 22 on the tailnet).
 #   remote-builders  this host knows every other builder (ssh alias, pinned key, machine list).
-#                    nixRemoteBuilders.auto = true  -> offload automatically (vps-emr): builders
-#                                                      first, local build if all are offline;
-#                    nixRemoteBuilders.auto = false -> build locally (workstations); ship a build on
-#                                                      demand with `offload <command>` (fish).
+#                    my.remote-builders.auto = true  -> offload automatically (vps-emr): builders
+#                                                       first, local build if all are offline;
+#                    my.remote-builders.auto = false -> build locally (workstations); ship a build on
+#                                                       demand with `offload <command>`.
 #
 # Client key: /root/.ssh/nixremote on each host (generated there, never committed);
 # its public half goes into `clientKeys`.
@@ -35,27 +35,34 @@ let
   ];
 in {
   flake.nixosModules = {
-    nix-builder = {lib, ...}: {
-      services.openssh = {
-        enable = true;
-        ports = [2222];
-        openFirewall = false; # each host opens 2222 where it is reachable
-        settings = {
-          PasswordAuthentication = false;
-          KbdInteractiveAuthentication = false;
-          PermitRootLogin = lib.mkDefault "no";
-          AllowUsers = ["nixremote"];
+    nix-builder = {
+      config,
+      lib,
+      ...
+    }: {
+      options.my.nix-builder.enable = lib.mkEnableOption "serve Nix builds to the other hosts (sshd on 2222)";
+      config = lib.mkIf config.my.nix-builder.enable {
+        services.openssh = {
+          enable = true;
+          ports = [2222];
+          openFirewall = false; # each host opens 2222 where it is reachable
+          settings = {
+            PasswordAuthentication = false;
+            KbdInteractiveAuthentication = false;
+            PermitRootLogin = lib.mkDefault "no";
+            AllowUsers = ["nixremote"];
+          };
         };
-      };
 
-      users.users.nixremote = {
-        isSystemUser = true;
-        group = "nixremote";
-        useDefaultShell = true; # nix needs a shell to run `nix-daemon --stdio`
-        openssh.authorizedKeys.keys = clientKeys;
+        users.users.nixremote = {
+          isSystemUser = true;
+          group = "nixremote";
+          useDefaultShell = true; # nix needs a shell to run `nix-daemon --stdio`
+          openssh.authorizedKeys.keys = clientKeys;
+        };
+        users.groups.nixremote = {};
+        nix.settings.trusted-users = ["root" "nixremote"];
       };
-      users.groups.nixremote = {};
-      nix.settings.trusted-users = ["root" "nixremote"];
     };
 
     remote-builders = {
@@ -64,7 +71,7 @@ in {
       pkgs,
       ...
     }: let
-      cfg = config.nixRemoteBuilders;
+      cfg = config.my.remote-builders;
       others = lib.filterAttrs (_: b: b.hostName != config.networking.hostName) builders;
       features = ["nixos-test" "benchmark" "big-parallel" "kvm"];
       machines =
@@ -81,13 +88,16 @@ in {
       # nix machines-file format, for `builders = @/etc/nix/remote-builders`
       machinesFile = lib.concatMapStrings (m: "ssh-ng://${m.sshUser}@${m.hostName} ${m.system} ${m.sshKey} ${toString m.maxJobs} ${toString m.speedFactor} ${lib.concatStringsSep "," m.supportedFeatures} - -\n") machines;
     in {
-      options.nixRemoteBuilders.auto = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = "Offload builds automatically (true) or only on demand with `offload` (false).";
+      options.my.remote-builders = {
+        enable = lib.mkEnableOption "know the other builders; offload automatically or with `offload`";
+        auto = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Offload builds automatically (true) or only on demand with `offload` (false).";
+        };
       };
 
-      config = {
+      config = lib.mkIf cfg.enable {
         programs.ssh = {
           extraConfig = lib.concatStrings (lib.mapAttrsToList (name: b: ''
               Host ${name}

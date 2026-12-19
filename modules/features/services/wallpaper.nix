@@ -2,6 +2,8 @@
   flake.nixosModules.wallpaper = {
     pkgs,
     vars,
+    config,
+    lib,
     ...
   }: let
     set-wallpapers = pkgs.writeShellScriptBin "set-wallpapers" ''
@@ -21,9 +23,12 @@
       echo "Wallpaper set with swaybg"
     '';
   in {
-    environment.systemPackages = [
-      set-wallpapers
-      pkgs.swaybg
-    ];
+    options.my.wallpaper.enable = lib.mkEnableOption "wallpaper service";
+    config = lib.mkIf config.my.wallpaper.enable {
+      environment.systemPackages = [
+        set-wallpapers
+        pkgs.swaybg
+      ];
+    };
   };
 }

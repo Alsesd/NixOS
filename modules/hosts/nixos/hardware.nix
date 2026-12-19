@@ -1,5 +1,5 @@
 _: {
-  flake.nixosModules.myMachineHardware = {
+  flake.nixosModules.host-nixos-hardware = {
     config,
     lib,
     modulesPath,

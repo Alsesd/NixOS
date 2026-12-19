@@ -2,31 +2,36 @@ _: {
   flake.nixosModules.boot = {
     pkgs,
     vars,
+    config,
+    lib,
     ...
   }: {
-    boot = {
-      loader = {
-        systemd-boot.enable = true;
-        efi.canTouchEfiVariables = true;
-      };
+    options.my.boot.enable = lib.mkEnableOption "bootloader and kernel";
+    config = lib.mkIf config.my.boot.enable {
+      boot = {
+        loader = {
+          systemd-boot.enable = true;
+          efi.canTouchEfiVariables = true;
+        };
 
-      kernelPackages = pkgs."linuxPackages_${vars.kernel}";
+        kernelPackages = pkgs."linuxPackages_${vars.kernel}";
 
-      blacklistedKernelModules = [
-        "psmouse"
-        "rtsx_pci"
-        "i2c_nvidia_gpu"
-        "ucsi_ccg"
-      ];
+        blacklistedKernelModules = [
+          "psmouse"
+          "rtsx_pci"
+          "i2c_nvidia_gpu"
+          "ucsi_ccg"
+        ];
 
-      kernelParams = [
-        "pcie_aspm=off"
-        "intel_pstate=active"
-      ];
+        kernelParams = [
+          "pcie_aspm=off"
+          "intel_pstate=active"
+        ];
 
-      kernel.sysctl = {
-        "fs.inotify.max_user_watches" = 524288;
-        "fs.inotify.max_user_instances" = 1024;
+        kernel.sysctl = {
+          "fs.inotify.max_user_watches" = 524288;
+          "fs.inotify.max_user_instances" = 1024;
+        };
       };
     };
   };

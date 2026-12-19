@@ -8,31 +8,36 @@
   flake.nixosModules.flake-checkout = {
     pkgs,
     vars,
+    config,
+    lib,
     ...
   }: let
     home = "/home/${vars.username}";
     dir = "${home}/.config/nixos";
   in {
-    systemd.services.flake-checkout = {
-      description = "Clone the NixOS flake to ~/.config/nixos if it is missing";
-      wantedBy = ["multi-user.target"];
-      wants = ["network-online.target"];
-      after = ["network-online.target"];
-      unitConfig.ConditionPathExists = "!${dir}";
-      path = [pkgs.git pkgs.openssh];
-      serviceConfig = {
-        Type = "oneshot";
-        User = vars.username;
-        Restart = "on-failure"; # e.g. network not ready yet
-        RestartSec = 30;
+    options.my.flake-checkout.enable = lib.mkEnableOption "clone this flake to ~/.config/nixos when missing";
+    config = lib.mkIf config.my.flake-checkout.enable {
+      systemd.services.flake-checkout = {
+        description = "Clone the NixOS flake to ~/.config/nixos if it is missing";
+        wantedBy = ["multi-user.target"];
+        wants = ["network-online.target"];
+        after = ["network-online.target"];
+        unitConfig.ConditionPathExists = "!${dir}";
+        path = [pkgs.git pkgs.openssh];
+        serviceConfig = {
+          Type = "oneshot";
+          User = vars.username;
+          Restart = "on-failure"; # e.g. network not ready yet
+          RestartSec = 30;
+        };
+        script = ''
+          mkdir -p ${home}/.config
+          git clone --origin Alsesd https://github.com/Alsesd/NixOS.git ${dir}.tmp
+          git -C ${dir}.tmp remote set-url --push Alsesd git@github.com:Alsesd/NixOS.git
+          mv ${dir}.tmp ${dir}
+        '';
+        preStart = "rm -rf ${dir}.tmp";
       };
-      script = ''
-        mkdir -p ${home}/.config
-        git clone --origin Alsesd https://github.com/Alsesd/NixOS.git ${dir}.tmp
-        git -C ${dir}.tmp remote set-url --push Alsesd git@github.com:Alsesd/NixOS.git
-        mv ${dir}.tmp ${dir}
-      '';
-      preStart = "rm -rf ${dir}.tmp";
     };
   };
 }

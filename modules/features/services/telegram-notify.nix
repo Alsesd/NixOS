@@ -164,8 +164,8 @@ _: {
       default = [];
       description = "Units that poll the bot (getUpdates): telegram-setup pauses them while it looks for the chat, then restarts them.";
     };
-
-    config = {
+    options.my.telegram-notify.enable = lib.mkEnableOption "Telegram notifications for servers";
+    config = lib.mkIf config.my.telegram-notify.enable {
       environment.systemPackages = [telegram-notify telegram-setup];
 
       systemd.services = {

@@ -3,6 +3,7 @@
     config,
     pkgs,
     vars,
+    lib,
     ...
   }: let
     phone = vars.blipPhone;
@@ -46,26 +47,26 @@
     imports = [
       inputs.blip.nixosModules.default
     ];
+    options.my.blip.enable = lib.mkEnableOption "Blip file sharing and Thunar send-to";
+    config = lib.mkIf config.my.blip.enable {
+      programs.blip.enable = true;
+      environment.systemPackages = [blip-send];
+      home-manager.users.${vars.username} = {
+        # Blip used to write its own ~/.config/autostart entry pinned to an old
+        # store path (blipnet-1.2.3, since garbage-collected), which shadowed
+        # the system entry, so Blip silently stopped starting at login. Own the
+        # file and mirror the module's managed entry.
+        xdg = {
+          configFile."autostart/net.blip.Blip.desktop" = {
+            text = config.environment.etc."xdg/autostart/net.blip.Blip.desktop".text;
+            force = true;
+          };
 
-    programs.blip.enable = true;
-
-    environment.systemPackages = [blip-send];
-
-    home-manager.users.${vars.username} = {
-      # Blip used to write its own ~/.config/autostart entry pinned to an old
-      # store path (blipnet-1.2.3, since garbage-collected), which shadowed
-      # the system entry, so Blip silently stopped starting at login. Own the
-      # file and mirror the module's managed entry.
-      xdg = {
-        configFile."autostart/net.blip.Blip.desktop" = {
-          text = config.environment.etc."xdg/autostart/net.blip.Blip.desktop".text;
-          force = true;
-        };
-
-        # Thunar right-click → Send To
-        dataFile = {
-          "Thunar/sendto/blip-phone.desktop".text = sendtoEntry "${phone.name} (Blip)" "blip-send %F";
-          "Thunar/sendto/blip-pick.desktop".text = sendtoEntry "Blip…" "blip-send --pick %F";
+          # Thunar right-click → Send To
+          dataFile = {
+            "Thunar/sendto/blip-phone.desktop".text = sendtoEntry "${phone.name} (Blip)" "blip-send %F";
+            "Thunar/sendto/blip-pick.desktop".text = sendtoEntry "Blip…" "blip-send --pick %F";
+          };
         };
       };
     };

@@ -3,6 +3,8 @@
   flake.nixosModules.creamlinux = {
     pkgs,
     inputs,
+    config,
+    lib,
     ...
   }: let
     # Pinned through flake.lock (update with `nix flake update creamlinux-installer`)
@@ -19,6 +21,9 @@
       '';
     };
   in {
-    environment.systemPackages = [creamlinux];
+    options.my.creamlinux.enable = lib.mkEnableOption "CreamLinux installer";
+    config = lib.mkIf config.my.creamlinux.enable {
+      environment.systemPackages = [creamlinux];
+    };
   };
 }

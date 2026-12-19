@@ -1,5 +1,5 @@
 _: {
-  flake.nixosModules.vpsEmrHardware = {modulesPath, ...}: {
+  flake.nixosModules.host-vps-emr-hardware = {modulesPath, ...}: {
     imports = [
       (modulesPath + "/profiles/qemu-guest.nix")
     ];
