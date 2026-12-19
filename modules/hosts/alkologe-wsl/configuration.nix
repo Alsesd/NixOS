@@ -44,18 +44,30 @@
       description = "zram swap (module from WSL's /lib/modules)";
       wantedBy = ["multi-user.target"];
       path = [pkgs.kmod pkgs.util-linux pkgs.gawk];
+      # Swap in use cannot be resized safely; a new size applies at the next WSL start.
+      restartIfChanged = false;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
       };
       script = ''
         modprobe -d / zram
+        swapon --show=NAME --noheadings | grep -q zram && exit 0
         dev=$(zramctl --find --algorithm lzo-rle --size "$(awk '/MemTotal/ {print $2}' /proc/meminfo)KiB")
         mkswap -q "$dev"
         swapon --priority 5 "$dev"
       '';
-      preStop = "swapoff /dev/zram0 || true; zramctl --reset /dev/zram0 || true";
+      preStop = ''
+        for dev in $(swapon --show=NAME --noheadings | grep zram); do
+          swapoff "$dev" && zramctl --reset "$dev" || true
+        done
+      '';
     };
+
+    # WSL stops a distro with `systemctl poweroff` looked up on a FHS PATH; without this link
+    # it gives up after 10 s and kills the VM uncleanly.
+    systemd.tmpfiles.rules = ["L+ /usr/bin/systemctl - - - - /run/current-system/sw/bin/systemctl"];
+
     boot.kernel.sysctl."vm.swappiness" = 180; # usual for zram: swap early, it is cheap
 
     # `, <tool>` runs any nixpkgs tool once; command-not-found suggests packages
