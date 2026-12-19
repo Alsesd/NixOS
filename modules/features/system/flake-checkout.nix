@@ -6,6 +6,7 @@
 # is never touched.
 {
   flake.nixosModules.flake-checkout = {
+    inventory,
     pkgs,
     vars,
     config,
@@ -32,8 +33,8 @@
         };
         script = ''
           mkdir -p ${home}/.config
-          git clone --origin Alsesd https://github.com/Alsesd/NixOS.git ${dir}.tmp
-          git -C ${dir}.tmp remote set-url --push Alsesd git@github.com:Alsesd/NixOS.git
+          git clone --origin Alsesd https://github.com/${inventory.user.repo}.git ${dir}.tmp
+          git -C ${dir}.tmp remote set-url --push Alsesd git@github.com:${inventory.user.repo}.git
           mv ${dir}.tmp ${dir}
         '';
         preStart = "rm -rf ${dir}.tmp";

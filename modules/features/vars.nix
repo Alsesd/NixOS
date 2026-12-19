@@ -1,7 +1,8 @@
 _: let
+  inventory = import ../../inventory.nix;
   vars = {
-    username = "alsesd";
-    timeZone = "Europe/Kyiv";
+    username = inventory.user.name;
+    inherit (inventory.user) timeZone;
     wallpaper = "/home/alsesd/Pictures/NixWallBin.png";
 
     # System Defaults
@@ -17,10 +18,8 @@ _: let
       peer = "a1c272cd-a38a-47c6-9485-764cab2f4624:5eb746e9-48b7-4e58-a432-659e54b5f1e8";
     };
 
-    # SSH public keys allowed to log in to servers (desktop key)
-    sshKeys = [
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIp9bu8kUV3QJ8YTFQljsTR60hxWcTo5UukXdATDpIB1 alsesd@nixos"
-    ];
+    # SSH keys of the user on every host (inventory.nix userKey); allowed to log in to the servers
+    sshKeys = builtins.filter (k: k != null) (map (h: h.userKey or null) (builtins.attrValues inventory.hosts));
 
     # System & Kernel Parameters
     stateVersion = "26.11";

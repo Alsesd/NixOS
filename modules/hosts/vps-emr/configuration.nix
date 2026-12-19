@@ -1,7 +1,7 @@
 {self, ...}: let
   # Contabo public network (values from the Contabo panel).
   net = {
-    ipv4 = "77.216.242.150";
+    ipv4 = (import ../../../inventory.nix).hosts.vps-emr.publicAddress;
     ipv4Prefix = 17; # 255.255.128.0 (Contabo panel)
     ipv4Gateway = "77.216.128.1"; # Contabo panel
   };

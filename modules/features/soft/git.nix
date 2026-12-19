@@ -1,6 +1,7 @@
 # git + lazygit for the user, with the shared settings and aliases (desktop and laptop WSL).
 {
   flake.nixosModules.git = {
+    inventory,
     vars,
     config,
     lib,
@@ -15,8 +16,7 @@
           enable = true;
 
           settings = {
-            user.name = "Alsesd";
-            user.email = "mr.alsesd@gmail.com";
+            user = {inherit (inventory.user.git) name email;};
 
             init.defaultBranch = "main";
 

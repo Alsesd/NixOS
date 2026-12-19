@@ -10,6 +10,7 @@
 # Docker is deliberately not configured here.
 {inputs, ...}: {
   flake.nixosModules.host-alkologe-wsl = {
+    inventory,
     pkgs,
     vars,
     ...
@@ -33,6 +34,15 @@
     # ("Open WSL folder"), and other prebuilt Linux binaries.
     programs.nix-ld.enable = true;
 
+    # Swap in compressed RAM instead of a swap file (.wslconfig: swap=0).
+    # WSL kernel 6.18 offers only lzo-rle/lzo for zram (no zstd).
+    zramSwap = {
+      enable = true;
+      algorithm = "lzo-rle";
+      memoryPercent = 50;
+    };
+    boot.kernel.sysctl."vm.swappiness" = 180; # usual for zram: swap early, it is cheap
+
     # `, <tool>` runs any nixpkgs tool once; command-not-found suggests packages
     programs.nix-index-database.comma.enable = true;
 
@@ -43,7 +53,7 @@
       AllowUsers = ["root"];
     };
     users.users.root.openssh.authorizedKeys.keys = vars.sshKeys;
-    networking.firewall.allowedTCPPorts = [2222]; # Windows' Hyper-V firewall limits it to the tailnet
+    networking.firewall.allowedTCPPorts = [inventory.builderPort]; # Windows' Hyper-V firewall limits it to the tailnet
 
     environment.systemPackages = with pkgs; [
       # dev + maintenance

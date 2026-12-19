@@ -11,28 +11,22 @@
 # Client key: /root/.ssh/nixremote on each host (generated there, never committed);
 # its public half goes into `clientKeys`.
 let
-  builders = {
-    desktop-builder = {
-      hostName = "nixos";
-      address = "100.109.108.22";
-      hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDKaHlet13G2RExFoRo6kUgNYdNPkAtNZHz12GDLidGz";
-      maxJobs = 4;
-      speedFactor = 4;
-    };
-    laptop-builder = {
-      hostName = "alkologe-wsl";
-      address = "100.92.252.123"; # Windows Tailscale address; WSL uses mirrored networking
-      hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPDR6IBbmsR/JGX55tA83u9FbvKqi58uyabuDUZb/LIJ";
-      maxJobs = 4;
-      speedFactor = 2;
-    };
-  };
+  inventory = import ../../../inventory.nix;
+  inherit (inventory) builderPort;
+  hosts = builtins.attrValues (builtins.mapAttrs (name: h: h // {inherit name;}) inventory.hosts);
 
-  clientKeys = [
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKpoSzG05Z2XiqiGGUFagAhTCDGR0PtssJC+g5c9szuH vps-emr nix remote builds"
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBNa+6faEoypry4Vjrq/X+y6dYa5FPool0mFfHJ3zjvG nixos nix remote builds"
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdahQlbVcQBX40scJAl+AHOPoX6QF6jVcUGcqEPLErz alkologe-wsl nix remote builds"
-  ];
+  # every host with a `builder` entry serves builds; alias "<host>-builder"
+  builders = builtins.listToAttrs (map (h: {
+    name = "${h.name}-builder";
+    value = {
+      hostName = h.name;
+      inherit (h) address hostKey;
+      inherit (h.builder) maxJobs speedFactor;
+    };
+  }) (builtins.filter (h: h ? builder) hosts));
+
+  # every host's /root/.ssh/nixremote.pub may use the builders
+  clientKeys = map (h: h.builder.clientKey or h.builderClientKey) (builtins.filter (h: h ? builder || h ? builderClientKey) hosts);
 in {
   flake.nixosModules = {
     nix-builder = {
@@ -44,7 +38,7 @@ in {
       config = lib.mkIf config.my.nix-builder.enable {
         services.openssh = {
           enable = true;
-          ports = [2222];
+          ports = [builderPort];
           openFirewall = false; # each host opens 2222 where it is reachable
           settings = {
             PasswordAuthentication = false;
@@ -102,12 +96,12 @@ in {
           extraConfig = lib.concatStrings (lib.mapAttrsToList (name: b: ''
               Host ${name}
                 HostName ${b.address}
-                Port 2222
+                Port ${toString builderPort}
             '')
             others);
           knownHosts =
             lib.mapAttrs (_: b: {
-              hostNames = ["[${b.address}]:2222"];
+              hostNames = ["[${b.address}]:${toString builderPort}"];
               publicKey = b.hostKey;
             })
             others;

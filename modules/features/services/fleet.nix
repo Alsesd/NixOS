@@ -4,9 +4,10 @@
 #   deploy <host> [switch|boot|test|build]   build here (offloaded to remote builders), activate on <host>
 #   vps-update / vps-boot / vps-build / vps-rollback   shortcuts for vps-emr
 #
-# Root access: vps-emr and alkologe-wsl by key (vars.sshKeys); the desktop through Tailscale SSH.
+# Hosts, addresses and keys come from inventory.nix. Root access: by key (vars.sshKeys) or Tailscale SSH.
 {
   flake.nixosModules.fleet = {
+    inventory,
     vars,
     config,
     lib,
@@ -14,51 +15,35 @@
   }: {
     options.my.fleet.enable = lib.mkEnableOption "SSH hosts, pinned keys and deploy helpers for every host";
     config = lib.mkIf config.my.fleet.enable {
-      programs.ssh.knownHosts = {
-        # generated on first boot of vps-emr
-        "vps-emr" = {
-          hostNames = ["vps-emr" "77.216.242.150"];
-          publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINXnUJXaHrdT0e8tb8MpoO189M/2RjwYBb0bFNQ8MN/D";
-        };
-        # desktop: Tailscale SSH on 22 presents the host's own key
-        "nixos" = {
-          hostNames = ["100.109.108.22"];
-          publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDKaHlet13G2RExFoRo6kUgNYdNPkAtNZHz12GDLidGz";
-        };
-        # laptop WSL: its own sshd on 2222 (same key as laptop-builder)
-        "alkologe-wsl" = {
-          hostNames = ["[100.92.252.123]:2222"];
-          publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPDR6IBbmsR/JGX55tA83u9FbvKqi58uyabuDUZb/LIJ";
-        };
-      };
+      # pinned host keys of every host in the inventory
+      programs.ssh.knownHosts =
+        lib.mapAttrs (name: h: {
+          hostNames =
+            [name (h.sshAddress or h.address)]
+            ++ lib.optional (h ? sshPort) "[${h.address}]:${toString h.sshPort}";
+          publicKey = h.hostKey;
+        })
+        inventory.hosts;
       home-manager.users.${vars.username} = {
         # SSH client entries for servers
         programs.ssh = {
           enable = true;
           enableDefaultConfig = false;
-          settings = {
-            "vps-emr" = {
-              HostName = "77.216.242.150";
-              User = vars.username;
-              IdentityFile = "~/.ssh/id_ed25519";
-              ServerAliveInterval = 30;
-            };
-            "vps-emr-root" = {
-              HostName = "77.216.242.150";
-              User = "root";
-              IdentityFile = "~/.ssh/id_ed25519";
-            };
-            "nixos-root" = {
-              HostName = "100.109.108.22";
-              User = "root";
-            };
-            "alkologe-wsl-root" = {
-              HostName = "100.92.252.123";
-              Port = 2222;
-              User = "root";
-              IdentityFile = "~/.ssh/id_ed25519";
-            };
-          };
+          # "<host>" logs in as the user, "<host>-root" as root (used by `deploy`)
+          settings =
+            lib.concatMapAttrs (name: h: let
+              base =
+                {
+                  HostName = h.sshAddress or h.address;
+                  IdentityFile = "~/.ssh/id_ed25519";
+                  ServerAliveInterval = 30;
+                }
+                // lib.optionalAttrs (h ? sshPort) {Port = h.sshPort;};
+            in {
+              ${name} = base // {User = vars.username;};
+              "${name}-root" = base // {User = "root";};
+            })
+            inventory.hosts;
         };
 
         programs.fish = let
@@ -69,7 +54,7 @@
             deploy = {
               description = "deploy <host> [switch|boot|test|build]: build here, activate on <host>";
               body = ''
-                set -l hosts nixos vps-emr alkologe-wsl
+                set -l hosts ${lib.concatStringsSep " " (lib.attrNames inventory.hosts)}
                 if test (count $argv) -lt 1; or not contains -- $argv[1] $hosts
                   echo "usage: deploy <$(string join '|' $hosts)> [switch|boot|test|build] [nh args...]" >&2
                   return 1

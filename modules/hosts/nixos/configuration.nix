@@ -1,5 +1,5 @@
 {self, ...}: {
-  flake.nixosModules.host-nixos = _: {
+  flake.nixosModules.host-nixos = {inventory, ...}: {
     imports = [self.nixosModules.host-nixos-hardware];
 
     # roles (inventory.nix): base, workstation, desktop. Host-only switches:
@@ -23,7 +23,7 @@
     };
 
     networking = {
-      firewall.interfaces.tailscale0.allowedTCPPorts = [2222]; # nix-builder sshd
+      firewall.interfaces.tailscale0.allowedTCPPorts = [inventory.builderPort]; # nix-builder sshd
       networkmanager = {
         enable = true;
         wifi = {

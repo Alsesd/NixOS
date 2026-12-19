@@ -154,17 +154,19 @@ _: {
       '';
     };
   in {
-    options.services.telegram-notify.envFile = lib.mkOption {
-      type = lib.types.str;
-      default = "/etc/telegram-notify.env";
-      description = "Env file holding TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (other lines are ignored and kept).";
+    options = {
+      services.telegram-notify.envFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/etc/telegram-notify.env";
+        description = "Env file holding TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (other lines are ignored and kept).";
+      };
+      services.telegram-notify.botUnits = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Units that poll the bot (getUpdates): telegram-setup pauses them while it looks for the chat, then restarts them.";
+      };
+      my.telegram-notify.enable = lib.mkEnableOption "Telegram notifications for servers";
     };
-    options.services.telegram-notify.botUnits = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [];
-      description = "Units that poll the bot (getUpdates): telegram-setup pauses them while it looks for the chat, then restarts them.";
-    };
-    options.my.telegram-notify.enable = lib.mkEnableOption "Telegram notifications for servers";
     config = lib.mkIf config.my.telegram-notify.enable {
       environment.systemPackages = [telegram-notify telegram-setup];
 

@@ -3,7 +3,8 @@
 #   roles                       which bundles of switches the host gets (modules/roles.nix)
 #   address / hostKey           fleet SSH entries and pinned keys, builders (modules/features/...)
 #   builder                     this host serves Nix builds; clientKey = its /root/.ssh/nixremote.pub
-#   userKey                     the user's SSH key on that host; allowed on the servers
+#   userKey                     the user's SSH key on that host; allowed on the servers (vars.sshKeys)
+#   sshAddress / sshPort        how root on this host is reached for `deploy` (default: address, 22)
 # Public repo: public keys and tailnet addresses only, never secrets.
 {
   user = {
@@ -37,6 +38,8 @@
       roles = ["workstation"];
       address = "100.92.252.123"; # Windows Tailscale client "alkologe"; WSL uses mirrored networking
       hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPDR6IBbmsR/JGX55tA83u9FbvKqi58uyabuDUZb/LIJ";
+      userKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFn6l7E6WpBgzXgi1FrZKPHAhY3gSESjPT+4eqbuMBBD alsesd@alkologe-wsl";
+      sshPort = 2222; # WSL's own sshd (Tailscale runs on Windows)
       builder = {
         maxJobs = 4;
         speedFactor = 2;
@@ -49,6 +52,7 @@
       roles = ["server"];
       address = "100.87.78.91";
       publicAddress = "77.216.242.150";
+      sshAddress = "77.216.242.150";
       hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINXnUJXaHrdT0e8tb8MpoO189M/2RjwYBb0bFNQ8MN/D";
       builderClientKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKpoSzG05Z2XiqiGGUFagAhTCDGR0PtssJC+g5c9szuH vps-emr nix remote builds";
     };
