@@ -26,11 +26,17 @@
       nix
       nh
 
+      # modules/features/GUI/
+      stylix # theme + fonts for Zed (same as the desktop)
+
       # modules/features/services/
       vps-maintenance
 
       # modules/features/shells/
       fish
+
+      # modules/features/soft/
+      zed # Linux Zed, shown on the Windows desktop through WSLg
     ];
 
     wsl = {
@@ -39,6 +45,10 @@
       startMenuLaunchers = false;
       interop.includePath = false; # keep Windows' PATH out of the Linux shell
     };
+
+    # Lets the Zed installed on Windows run its downloaded remote server here
+    # ("Open WSL folder"), and other prebuilt Linux binaries.
+    programs.nix-ld.enable = true;
 
     networking.hostName = "alkologe-wsl";
     nixpkgs.hostPlatform = "x86_64-linux";
