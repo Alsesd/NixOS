@@ -18,6 +18,7 @@ in {
       legkyi.enable = true;
       legkyi-monitor.enable = true;
       legkyi-backup.enable = true;
+      legkyi-beta.enable = true; # legkyi-beta-up / legkyi-beta-down, by hand only
       remote-builders.auto = true; # offload to desktop/laptop, build here only if both are offline
     };
 
