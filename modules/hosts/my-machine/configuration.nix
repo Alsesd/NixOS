@@ -58,6 +58,7 @@
       blip
       creamlinux
       helix
+      git
       kitty
       steam
       thunar

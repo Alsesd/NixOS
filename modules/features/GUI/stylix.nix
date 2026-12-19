@@ -17,6 +17,8 @@
 
     stylix = {
       enable = true;
+      # nixos-unstable already reports 27.05 while stylix master declares 26.11: same channel, not a mismatch
+      enableReleaseChecks = false;
       polarity = "dark";
 
       homeManagerIntegration = {
@@ -83,6 +85,9 @@
     programs.dconf.enable = true;
 
     # Rofi is not used; its stylix target triggers a renamed-option warning
-    home-manager.users.${vars.username}.stylix.targets.rofi.enable = false;
+    home-manager.users.${vars.username}.stylix = {
+      enableReleaseChecks = false;
+      targets.rofi.enable = false;
+    };
   };
 }

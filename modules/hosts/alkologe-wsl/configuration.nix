@@ -47,6 +47,7 @@
 
       # modules/features/soft/
       claude-code
+      git
       zed # Linux Zed, shown on the Windows desktop through WSLg
     ];
 
@@ -82,7 +83,6 @@
       gh
       tmux
       helix
-      lazygit
       mosh
 
       # toolbox
@@ -107,18 +107,6 @@
 
     home-manager.users.${vars.username} = {
       programs = {
-        git = {
-          enable = true;
-          settings = {
-            user.name = "Alsesd";
-            user.email = "mr.alsesd@gmail.com";
-            init.defaultBranch = "main";
-            pull.rebase = true;
-            push.autoSetupRemote = true;
-            fetch.prune = true;
-          };
-        };
-
         # cd into a project with `.envrc` (e.g. `use flake github:Alsesd/NixOS#go`) loads its dev shell
         direnv = {
           enable = true;
@@ -130,7 +118,6 @@
           explorer = "/mnt/c/Windows/explorer.exe";
           open = "/mnt/c/Windows/explorer.exe"; # open a file/folder/URL with its Windows app
           clip = "/mnt/c/Windows/System32/clip.exe";
-          lg = "lazygit";
           projects = "cd ~/Projects";
         };
       };

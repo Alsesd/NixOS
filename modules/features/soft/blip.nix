@@ -56,16 +56,18 @@
       # store path (blipnet-1.2.3, since garbage-collected), which shadowed
       # the system entry, so Blip silently stopped starting at login. Own the
       # file and mirror the module's managed entry.
-      xdg.configFile."autostart/net.blip.Blip.desktop" = {
-        text = config.environment.etc."xdg/autostart/net.blip.Blip.desktop".text;
-        force = true;
-      };
+      xdg = {
+        configFile."autostart/net.blip.Blip.desktop" = {
+          text = config.environment.etc."xdg/autostart/net.blip.Blip.desktop".text;
+          force = true;
+        };
 
-      # Thunar right-click → Send To
-      xdg.dataFile."Thunar/sendto/blip-phone.desktop".text =
-        sendtoEntry "${phone.name} (Blip)" "blip-send %F";
-      xdg.dataFile."Thunar/sendto/blip-pick.desktop".text =
-        sendtoEntry "Blip…" "blip-send --pick %F";
+        # Thunar right-click → Send To
+        dataFile = {
+          "Thunar/sendto/blip-phone.desktop".text = sendtoEntry "${phone.name} (Blip)" "blip-send %F";
+          "Thunar/sendto/blip-pick.desktop".text = sendtoEntry "Blip…" "blip-send --pick %F";
+        };
+      };
     };
   };
 }

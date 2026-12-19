@@ -34,7 +34,7 @@
 
       # Gaming helpers
       protonup-qt
-      nvtopPackages.nvidia
+      nvtop
 
       # Dev CLIs
       nodejs_26
