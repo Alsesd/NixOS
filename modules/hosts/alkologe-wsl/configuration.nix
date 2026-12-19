@@ -38,6 +38,8 @@
     # Not `zramSwap`: its generator runs at boot before the module can load, and NixOS's modprobe
     # looks in its own kernel dir while WSL mounts its modules at /lib/modules/<version>.
     # The WSL kernel offers only lzo-rle/lzo for zram (no zstd).
+    # Sized at 100% of the VM's RAM: at ~2-3x compression it costs ~3-4 GB, so the 8 GB VM
+    # (.wslconfig memory=8GB, the hard cap Windows sees) holds ~12 GB of working memory.
     systemd.services.zram-swap = {
       description = "zram swap (module from WSL's /lib/modules)";
       wantedBy = ["multi-user.target"];
@@ -48,7 +50,7 @@
       };
       script = ''
         modprobe -d / zram
-        dev=$(zramctl --find --algorithm lzo-rle --size "$(awk '/MemTotal/ {print int($2 / 2)}' /proc/meminfo)KiB")
+        dev=$(zramctl --find --algorithm lzo-rle --size "$(awk '/MemTotal/ {print $2}' /proc/meminfo)KiB")
         mkswap -q "$dev"
         swapon --priority 5 "$dev"
       '';
