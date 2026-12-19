@@ -364,6 +364,8 @@ _: {
     # and for the owner's chat only 🚀 Deploy · ↩️ Rollback (each asks for a confirmation, valid 3 minutes).
     # (also /check /status /health /errors /vps /syserrors). Full check leaves out the system errors.
     # Read-only, except the owner's Deploy/Rollback, which start the legkyi-deploy@ / legkyi-rollback units.
+    beta = config.my.legkyi-beta.enable or false;
+    betaRoot = "/var/lib/legkyi-beta";
     bot = pkgs.writeShellApplication {
       name = "legkyi-bot";
       runtimeInputs = with pkgs; [curl jq coreutils gnugrep gnused gawk systemd procps findutils fail2ban health status payments];
@@ -397,8 +399,9 @@ _: {
         }
 
         keyboard='{"keyboard":[[{"text":"🩺 Full check"}],[{"text":"📊 Status"},{"text":"✅ Health"}],[{"text":"📜 Errors"},{"text":"🖥 VPS"}],[{"text":"⚙️ System errors"},{"text":"💳 Payments"}]],"resize_keyboard":true,"is_persistent":true}'
-        # the owner's chat also gets the deploy controls
-        owner_keyboard='{"keyboard":[[{"text":"🩺 Full check"}],[{"text":"📊 Status"},{"text":"✅ Health"}],[{"text":"📜 Errors"},{"text":"🖥 VPS"}],[{"text":"⚙️ System errors"},{"text":"💳 Payments"}],[{"text":"🚀 Deploy"},{"text":"↩️ Rollback"}]],"resize_keyboard":true,"is_persistent":true}'
+        # the owner's chat also gets the deploy controls (and 🧪 Beta up · 🛑 Beta down when my.legkyi-beta is on)
+        beta_row='${lib.optionalString beta '',[{"text":"🧪 Beta up"},{"text":"🛑 Beta down"}]''}'
+        owner_keyboard='{"keyboard":[[{"text":"🩺 Full check"}],[{"text":"📊 Status"},{"text":"✅ Health"}],[{"text":"📜 Errors"},{"text":"🖥 VPS"}],[{"text":"⚙️ System errors"},{"text":"💳 Payments"}],[{"text":"🚀 Deploy"},{"text":"↩️ Rollback"}]'"$beta_row"'],"resize_keyboard":true,"is_persistent":true}'
         confirm_kb="" # set for one message: a confirmation keyboard
         pending="" pending_arg="" pending_at=0
 
@@ -456,6 +459,39 @@ _: {
             send "↩️ No older build to go back to (live: ''${live:-none})."
           else
             ask rollback "$prev" "✅ Roll back to $prev" "↩️ Roll back from $live to $prev? Confirm within 3 minutes."
+          fi
+        }
+
+        beta_state() { # running / starting / off, and the info of a running beta
+          if systemctl is-active --quiet legkyi-beta-up.service; then echo starting
+          elif systemctl is-active --quiet legkyi-beta.service; then echo running
+          else echo off; fi
+        }
+        beta_info() { sed 's/^ref=/build: /; s/^started=/started: /; s/^copy=/data copied: /' ${betaRoot}/info 2>/dev/null || true; }
+        offer_beta_up() {
+          case "$(beta_state)" in
+            starting) send "🧪 The beta is being built and started already. I will report when it is up." ;;
+            running)
+              ask beta_up restart "✅ Restart beta" "$(
+                echo "🧪 The beta is running:"
+                beta_info
+                echo
+                echo "Restart it with the newest beta/order-desk and a FRESH copy of the live data? Everything done in the current beta is lost. Confirm within 3 minutes."
+              )"
+              ;;
+            *) ask beta_up start "✅ Start beta" "🧪 Start the beta (newest beta/order-desk) on a fresh copy of the live data? It is built first (a few minutes), runs at most 8 hours and touches nothing in production. Confirm within 3 minutes." ;;
+          esac
+        }
+        offer_beta_down() {
+          if [ "$(beta_state)" = off ]; then
+            send "🧪 The beta is not running."
+          else
+            ask beta_down stop "✅ Stop beta" "$(
+              echo "🛑 Stop the beta?"
+              beta_info
+              echo
+              echo "Its copy of the data is deleted. Confirm within 3 minutes."
+            )"
           fi
         }
 
@@ -519,12 +555,43 @@ _: {
             "🖥 VPS" | /vps*) send "$(section_vps)" ;;
             "⚙️ System errors" | /syserrors*) send "$(section_syserrors)" ;;
             "💳 Payments" | /payments*) send "$(legkyi-payments 2>&1)" ;;
-            "🚀 Deploy" | /deploy* | "↩️ Rollback" | /rollback* | "✅ Deploy "* | "✅ Roll back to "* | "✖️ Cancel")
+            "🚀 Deploy" | /deploy* | "↩️ Rollback" | /rollback* | "✅ Deploy "* | "✅ Roll back to "* | "✖️ Cancel" \
+              | "🧪 Beta up" | /betaup* | "🛑 Beta down" | /betadown* | "✅ Start beta" | "✅ Restart beta" | "✅ Stop beta")
               if [ "$reply" != "$chat" ]; then
-                send "Only the owner can deploy or roll back."
+                send "Only the owner can deploy, roll back or run the beta."
                 return
               fi
               case "$1" in
+                "🧪 Beta up" | /betaup* | "🛑 Beta down" | /betadown* | "✅ Start beta" | "✅ Restart beta" | "✅ Stop beta")
+                  if [ -z "$beta_row" ]; then
+                    send "The beta is not set up on this server (my.legkyi-beta)."
+                    return
+                  fi
+                  ;;
+              esac
+              case "$1" in
+                "🧪 Beta up" | /betaup*) offer_beta_up ;;
+                "🛑 Beta down" | /betadown*) offer_beta_down ;;
+                "✅ Start beta" | "✅ Restart beta")
+                  pending_was=$pending
+                  pending=""
+                  if [ "$pending_was" = beta_up ] && [ $(($(date +%s) - pending_at)) -le 180 ]; then
+                    systemctl start --no-block legkyi-beta-up.service
+                    send "🧪 Building and starting the beta (a few minutes). I will report when it is up."
+                  else
+                    send "That confirmation expired. Press 🧪 Beta up again."
+                  fi
+                  ;;
+                "✅ Stop beta")
+                  pending_was=$pending
+                  pending=""
+                  if [ "$pending_was" = beta_down ] && [ $(($(date +%s) - pending_at)) -le 180 ]; then
+                    systemctl start --no-block legkyi-beta-down.service
+                    send "🛑 Stopping the beta. I will confirm when its copy is deleted."
+                  else
+                    send "That confirmation expired. Press 🛑 Beta down again."
+                  fi
+                  ;;
                 "🚀 Deploy" | /deploy*) offer_deploy ;;
                 "↩️ Rollback" | /rollback*) offer_rollback ;;
                 "✅ Deploy "*)
@@ -555,14 +622,14 @@ _: {
               ;;
             /start* | /help* | /menu*)
               owner_help=""
-              [ "$reply" = "$chat" ] && owner_help="; 🚀 Deploy = install the newest Soup release (asks to confirm); ↩️ Rollback = back to the previous build"
+              [ "$reply" = "$chat" ] && owner_help="; 🚀 Deploy = install the newest Soup release (asks to confirm); ↩️ Rollback = back to the previous build${lib.optionalString beta "; 🧪 Beta up / 🛑 Beta down = start or stop the test copy at beta.<domain> (asks to confirm)"}"
               send "Легкий звіт server bot. Press a button: 🩺 Full check = everything; ✅ Health = live checks; 📊 Status = app summary; 📜 Errors = recent app warnings and errors; 🖥 VPS = server resources; ⚙️ System errors = system-wide errors (often harmless noise); 💳 Payments = upcoming payments and running costs$owner_help."
               ;;
             *) send "Unknown command. Use the buttons below." ;;
           esac
         }
 
-        api setMyCommands --data-urlencode 'commands=[{"command":"check","description":"Full check: health, status, VPS, errors"},{"command":"health","description":"Live health checks"},{"command":"status","description":"App status"},{"command":"errors","description":"Recent warnings and errors"},{"command":"vps","description":"Server resources"},{"command":"syserrors","description":"System-wide errors and failed services"},{"command":"payments","description":"Upcoming payments and running costs"},{"command":"deploy","description":"Deploy the newest release (owner)"},{"command":"rollback","description":"Back to the previous build (owner)"}]' -o /dev/null || true
+        api setMyCommands --data-urlencode 'commands=[{"command":"check","description":"Full check: health, status, VPS, errors"},{"command":"health","description":"Live health checks"},{"command":"status","description":"App status"},{"command":"errors","description":"Recent warnings and errors"},{"command":"vps","description":"Server resources"},{"command":"syserrors","description":"System-wide errors and failed services"},{"command":"payments","description":"Upcoming payments and running costs"},{"command":"deploy","description":"Deploy the newest release (owner)"},{"command":"rollback","description":"Back to the previous build (owner)"}${lib.optionalString beta '',{"command":"betaup","description":"Start the beta on a copy of the data (owner)"},{"command":"betadown","description":"Stop the beta (owner)"}''}]' -o /dev/null || true
 
         # start after the newest pending update: commands sent while the bot was down are not replayed
         offset="$(api getUpdates --data offset=-1 --data timeout=0 | jq -r '(.result[-1].update_id // -1) + 1')" || offset=0
