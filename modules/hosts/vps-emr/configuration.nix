@@ -25,6 +25,7 @@ in {
 
       # modules/features/system/
       nix
+      remote-builders
       server-hardening
 
       # modules/features/services/
@@ -95,23 +96,10 @@ in {
     # Outgoing SSH (pinned host keys):
     # - github.com: per-repo deploy key. ~/.ssh/github_emr is generated on the server and never
     #   committed; its public half is a write-enabled deploy key in the EasyMourningReport repo.
-    # - desktop-builder: the desktop as a remote Nix builder over Tailscale (see nix.buildMachines).
-    programs.ssh = {
-      extraConfig = ''
-        Host desktop-builder
-          HostName 100.109.108.22
-          Port 2222
-      '';
-      knownHosts = {
-        "github.com" = {
-          hostNames = ["github.com"];
-          publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
-        };
-        "desktop-builder" = {
-          hostNames = ["[100.109.108.22]:2222"];
-          publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDKaHlet13G2RExFoRo6kUgNYdNPkAtNZHz12GDLidGz";
-        };
-      };
+    # (remote builders: see modules/features/system/remote-builders.nix)
+    programs.ssh.knownHosts."github.com" = {
+      hostNames = ["github.com"];
+      publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
     };
 
     home-manager.users.${vars.username}.programs.ssh = {
@@ -139,28 +127,11 @@ in {
     };
 
     # -------------------------------------------------------------------- nix
-    # Offload builds to the desktop over Tailscale; if it is offline, Nix builds locally.
-    # /root/.ssh/nixremote is generated on the server (never committed); its public half is
-    # authorized for the `nixremote` user in modules/hosts/my-machine/configuration.nix.
+    # Builds are offloaded to the desktop/laptop builders (remote-builders module);
+    # if they are offline, Nix builds locally. /root/.ssh/nixremote is generated on the server.
+    nixRemoteBuilders.auto = true; # offload to desktop/laptop, build here only if both are offline
     nix = {
-      distributedBuilds = true;
-      buildMachines = [
-        {
-          hostName = "desktop-builder";
-          sshUser = "nixremote";
-          sshKey = "/root/.ssh/nixremote";
-          protocol = "ssh-ng";
-          system = "x86_64-linux";
-          maxJobs = 4;
-          speedFactor = 4;
-          supportedFeatures = ["nixos-test" "benchmark" "big-parallel" "kvm"];
-        }
-      ];
-      settings = {
-        trusted-users = ["root" "@wheel"];
-        builders-use-substitutes = true; # the desktop fetches from caches itself
-        connect-timeout = 5; # fall back to local builds quickly when the desktop is offline
-      };
+      settings.trusted-users = ["root" "@wheel"];
       gc = {
         automatic = true;
         dates = "weekly";
