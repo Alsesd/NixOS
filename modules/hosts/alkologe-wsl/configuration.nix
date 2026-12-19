@@ -35,11 +35,24 @@
     programs.nix-ld.enable = true;
 
     # Swap in compressed RAM instead of a swap file (.wslconfig: swap=0).
-    # WSL kernel 6.18 offers only lzo-rle/lzo for zram (no zstd).
-    zramSwap = {
-      enable = true;
-      algorithm = "lzo-rle";
-      memoryPercent = 50;
+    # Not `zramSwap`: its generator runs at boot before the module can load, and NixOS's modprobe
+    # looks in its own kernel dir while WSL mounts its modules at /lib/modules/<version>.
+    # The WSL kernel offers only lzo-rle/lzo for zram (no zstd).
+    systemd.services.zram-swap = {
+      description = "zram swap (module from WSL's /lib/modules)";
+      wantedBy = ["multi-user.target"];
+      path = [pkgs.kmod pkgs.util-linux pkgs.gawk];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        modprobe -d / zram
+        dev=$(zramctl --find --algorithm lzo-rle --size "$(awk '/MemTotal/ {print int($2 / 2)}' /proc/meminfo)KiB")
+        mkswap -q "$dev"
+        swapon --priority 5 "$dev"
+      '';
+      preStop = "swapoff /dev/zram0 || true; zramctl --reset /dev/zram0 || true";
     };
     boot.kernel.sysctl."vm.swappiness" = 180; # usual for zram: swap early, it is cheap
 
