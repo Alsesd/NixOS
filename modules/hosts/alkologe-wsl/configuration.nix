@@ -46,6 +46,7 @@
       fish
 
       # modules/features/soft/
+      claude-code
       zed # Linux Zed, shown on the Windows desktop through WSLg
     ];
 
@@ -78,7 +79,6 @@
 
     environment.systemPackages = with pkgs; [
       # dev + maintenance
-      claude-code
       gh
       tmux
       helix

@@ -63,6 +63,7 @@
       thunar
       yazi
       zed
+      claude-code
     ];
 
     nixpkgs.config.allowUnfree = true;

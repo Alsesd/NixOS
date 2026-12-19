@@ -38,7 +38,6 @@
 
       # Dev CLIs
       nodejs_26
-      claude-code
       claude-mergetool
       antigravity-cli
     ];

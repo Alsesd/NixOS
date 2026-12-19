@@ -38,13 +38,15 @@ in {
 
       # modules/features/shells/
       fish
+
+      # modules/features/soft/
+      claude-code
     ];
 
     nixpkgs.config.allowUnfree = true;
 
     environment.systemPackages = with pkgs; [
       git
-      claude-code
       tmux
       kitty.terminfo # TERM=xterm-kitty when connecting from kitty (tmux, htop, etc. need it)
     ];
