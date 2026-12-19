@@ -35,9 +35,12 @@ _: {
     # runs as root after every stop of the dev unit (systemd sets SERVICE_RESULT): delete the copy, report
     cleanup = pkgs.writeShellApplication {
       name = "legkyi-dev-cleanup";
-      runtimeInputs = with pkgs; [coreutils];
+      runtimeInputs = with pkgs; [coreutils findutils];
       text = ''
-        rm -rf ${root}/data ${root}/info
+        # Empty data/ rather than remove it: while the unit stops it is still mounted into the service (ReadWritePaths),
+        # so removing the folder itself fails with "Device or resource busy" and marks the stop as failed.
+        find ${root}/data -mindepth 1 -delete 2>/dev/null || true
+        rm -f ${root}/info
         case "''${SERVICE_RESULT:-success}" in
           success) why="" ;;
           timeout) why=" (8-hour limit reached)" ;;
