@@ -23,6 +23,7 @@
       boot
       nix
       nh
+      flake-checkout # ~/.config/nixos
       nix-builder # serves builds to the other hosts (sshd on 2222, tailscale0 only)
       remote-builders # and offloads to the laptop when it is up
 

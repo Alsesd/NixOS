@@ -32,6 +32,7 @@
       # modules/features/system/
       nix
       nh
+      flake-checkout # ~/.config/nixos
       nix-builder
       remote-builders
 

@@ -25,6 +25,7 @@ in {
 
       # modules/features/system/
       nix
+      flake-checkout # ~/.config/nixos
       remote-builders
       server-hardening
 
