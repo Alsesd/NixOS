@@ -1,5 +1,8 @@
 _: {
   flake.nixosModules.nix = {pkgs, ...}: {
+    # every host uses unfree packages (nvidia, steam, zed, ...); the flake's own pkgs set this in parts.nix
+    nixpkgs.config.allowUnfree = true;
+
     nix = {
       optimise = {
         automatic = true;

@@ -26,6 +26,11 @@
           deadnix --fail ${inputs.self}
           touch $out
         '';
+        # same style as `nix fmt`
+        alejandra = pkgs.runCommand "alejandra" {nativeBuildInputs = [pkgs.alejandra];} ''
+          alejandra --check ${inputs.self}
+          touch $out
+        '';
       };
     };
   };

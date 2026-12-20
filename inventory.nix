@@ -3,6 +3,7 @@
 #   roles                       which bundles of switches the host gets (modules/roles.nix)
 #   address / hostKey           fleet SSH entries and pinned keys, builders (modules/features/...)
 #   builder                     this host serves Nix builds; clientKey = its /root/.ssh/nixremote.pub
+#   builderClientKey            a host that only uses the builders (no `builder`): its /root/.ssh/nixremote.pub
 #   userKey                     the user's SSH key on that host; allowed on the servers (vars.sshKeys)
 #   sshAddress / sshPort        how root on this host is reached for `deploy` (default: address, 22)
 # Public repo: public keys and tailnet addresses only, never secrets.

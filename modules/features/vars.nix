@@ -3,7 +3,7 @@ _: let
   vars = {
     username = inventory.user.name;
     inherit (inventory.user) timeZone;
-    wallpaper = "/home/alsesd/Pictures/NixWallBin.png";
+    wallpaper = "/home/${inventory.user.name}/Pictures/NixWallBin.png";
 
     # System Defaults
     terminal = "kitty";
