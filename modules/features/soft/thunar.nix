@@ -6,49 +6,67 @@
     config,
     ...
   }: let
-    phone = vars.blipPhone.name;
+    allFiles = ["directories" "audio-files" "image-files" "other-files" "text-files" "video-files"];
+
+    # Right-click → Blip ▸ Send to <device> (vars.blipDevices) | Send elsewhere…
+    blipActions =
+      map (d: {
+        id = "nix-blip-${d.name}";
+        name = "Send to ${d.name}";
+        submenu = "Blip";
+        description = "Send the selection to ${d.name} with Blip";
+        inherit (d) icon;
+        command = "blip-send --to ${d.name} %F";
+        types = allFiles;
+      })
+      vars.blipDevices
+      ++ [
+        {
+          id = "nix-blip-elsewhere";
+          name = "Send elsewhere…";
+          submenu = "Blip";
+          description = "Open Blip's send page with the selection";
+          icon = "net.blip.Blip";
+          command = "blip-send %F";
+          types = allFiles;
+        }
+      ];
 
     # Thunar custom actions (right-click menu), declared instead of edited in
     # Thunar's GUI. Thunar can't save edits made in its "Configure custom
     # actions" dialog while this file is managed; change them here.
     #   %f = one path, %F = all selected paths
-    actions = [
-      {
-        id = "nix-terminal-here";
-        name = "Open Terminal Here";
-        icon = "utilities-terminal";
-        command = "kitty --directory %f";
-        types = ["directories"];
-      }
-      {
-        id = "nix-blip-phone";
-        name = "Send to ${phone}";
-        description = "Send the selection to ${phone} with Blip, no picker";
-        icon = "net.blip.Blip";
-        command = "blip-send %F";
-        types = ["directories" "audio-files" "image-files" "other-files" "text-files" "video-files"];
-      }
-      {
-        id = "nix-open-zed";
-        name = "Open in Zed";
-        icon = "dev.zed.Zed";
-        command = "zeditor %F";
-        types = ["directories" "text-files"];
-      }
-      {
-        id = "nix-copy-path";
-        name = "Copy Path";
-        icon = "edit-copy";
-        command = "wl-copy -- %F";
-        types = ["directories" "audio-files" "image-files" "other-files" "text-files" "video-files"];
-      }
-    ];
+    actions =
+      [
+        {
+          id = "nix-terminal-here";
+          name = "Open Terminal Here";
+          icon = "utilities-terminal";
+          command = "kitty --directory %f";
+          types = ["directories"];
+        }
+        {
+          id = "nix-open-zed";
+          name = "Open in Zed";
+          icon = "dev.zed.Zed";
+          command = "zeditor %F";
+          types = ["directories" "text-files"];
+        }
+        {
+          id = "nix-copy-path";
+          name = "Copy Path";
+          icon = "edit-copy";
+          command = "wl-copy -- %F";
+          types = allFiles;
+        }
+      ]
+      ++ lib.optionals config.my.blip.enable blipActions;
 
     ucaAction = a: ''
       <action>
       	<icon>${a.icon}</icon>
       	<name>${a.name}</name>
-      	<submenu></submenu>
+      	<submenu>${a.submenu or ""}</submenu>
       	<unique-id>${a.id}</unique-id>
       	<command>${a.command}</command>
       	<description>${a.description or ""}</description>

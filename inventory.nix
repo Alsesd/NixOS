@@ -35,7 +35,7 @@
 
     alkologe-wsl = {
       system = "x86_64-linux";
-      roles = ["workstation"];
+      roles = ["workstation" "headless"];
       address = "100.92.252.123"; # Windows Tailscale client "alkologe"; WSL uses mirrored networking
       hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPDR6IBbmsR/JGX55tA83u9FbvKqi58uyabuDUZb/LIJ";
       userKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFn6l7E6WpBgzXgi1FrZKPHAhY3gSESjPT+4eqbuMBBD alsesd@alkologe-wsl";
@@ -49,7 +49,7 @@
 
     vps-emr = {
       system = "x86_64-linux";
-      roles = ["server"];
+      roles = ["server" "headless"];
       address = "100.87.78.91";
       publicAddress = "77.216.242.150";
       sshAddress = "77.216.242.150";

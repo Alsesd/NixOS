@@ -13,7 +13,7 @@ in {
   }: {
     imports = with self.nixosModules; [host-vps-emr-hardware host-vps-emr-disko];
 
-    # roles (inventory.nix): base, server. Host-only switches:
+    # roles (inventory.nix): base, server, headless. Host-only switches:
     my = {
       legkyi.enable = true;
       legkyi-monitor.enable = true;

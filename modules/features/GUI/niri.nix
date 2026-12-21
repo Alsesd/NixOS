@@ -379,7 +379,7 @@ _: {
                  Mod+O repeat=false { toggle-overview; }
                  Mod+B {spawn "zen-twilight";}
                  Mod+Q repeat=false { close-window; }
-                 Mod+E {spawn "kitty" "-e" "yazi";}
+                 Mod+E {spawn "thunar";}
                  Mod+Left  { focus-column-left; }
                  Mod+Down  { focus-window-down; }
                  Mod+Up    { focus-window-up; }

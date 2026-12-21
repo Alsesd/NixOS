@@ -11,12 +11,20 @@ _: let
     browser = "zen";
     fileManager = "thunar";
 
-    # Blip one-click target (Thunar "Send to phone").
-    # Format "<blip user id>:<device id>" (from Blip's local state).
-    blipPhone = {
-      name = "marble";
-      peer = "a1c272cd-a38a-47c6-9485-764cab2f4624:5eb746e9-48b7-4e58-a432-659e54b5f1e8";
-    };
+    # Blip devices in Thunar's right-click "Blip" submenu ("Send to <name>").
+    # peer = "<blip user id>:<device id>" (from Blip's local state).
+    blipDevices = [
+      {
+        name = "marble";
+        icon = "phone";
+        peer = "a1c272cd-a38a-47c6-9485-764cab2f4624:5eb746e9-48b7-4e58-a432-659e54b5f1e8";
+      }
+      {
+        name = "pipa";
+        icon = "tablet";
+        peer = "a1c272cd-a38a-47c6-9485-764cab2f4624:e87bc1c0-9a75-4ebf-8a7d-e7d6a76ff9ec";
+      }
+    ];
 
     # SSH keys of the user on every host (inventory.nix userKey); allowed to log in to the servers
     sshKeys = builtins.filter (k: k != null) (map (h: h.userKey or null) (builtins.attrValues inventory.hosts));

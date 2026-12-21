@@ -26,12 +26,13 @@
         "helix"
         "kitty"
         "thunar"
-        "yazi"
         "mosh"
         "system-tweaks"
         "tailscale"
       ];
       server = ["server-hardening" "tailscale" "telegram-notify"];
+      # hosts without a GUI (WSL, VPS): terminal file manager instead of Thunar
+      headless = ["yazi"];
     };
   in {
     options.my.roles =

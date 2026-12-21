@@ -19,7 +19,7 @@
       inputs.nixos-wsl.nixosModules.default
       inputs.nix-index-database.nixosModules.nix-index
     ];
-    # roles (inventory.nix): base, workstation. No host-only switches.
+    # roles (inventory.nix): base, workstation, headless. No host-only switches.
 
     wsl = {
       enable = true;
