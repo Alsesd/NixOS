@@ -364,11 +364,15 @@ _: {
     # and for the owner's chat only 🚀 Deploy · ↩️ Rollback (each asks for a confirmation, valid 3 minutes).
     # (also /check /status /health /errors /vps /syserrors). Full check leaves out the system errors.
     # Read-only, except the owner's Deploy/Rollback, which start the legkyi-deploy@ / legkyi-rollback units.
+    # 🖼 Slideshow: photos, videos, round videos and files the OWNER sends or forwards are streamed from
+    # Telegram straight into the Google Drive folder "Slideshow" (curl | rclone rcat: nothing lands on disk).
+    # Drive is only a drop-off: /slideshow shows what is there, /slideshow_clear empties it (asks to confirm).
+    # Bots can download files up to 20 MB only; a bigger file is skipped and the bot says which one.
     dev = config.my.legkyi-dev.enable or false;
     devRoot = "/var/lib/legkyi-dev";
     bot = pkgs.writeShellApplication {
       name = "legkyi-bot";
-      runtimeInputs = with pkgs; [curl jq coreutils gnugrep gnused gawk systemd procps findutils fail2ban health status payments];
+      runtimeInputs = with pkgs; [curl jq coreutils gnugrep gnused gawk systemd procps findutils fail2ban rclone health status payments];
       text = ''
         ${upHuman}
         envfile=${config.services.telegram-notify.envFile}
@@ -403,22 +407,98 @@ _: {
         dev_row='${lib.optionalString dev '',[{"text":"🧪 Dev up"},{"text":"🛑 Dev down"}]''}'
         owner_keyboard='{"keyboard":[[{"text":"🩺 Full check"}],[{"text":"📊 Status"},{"text":"✅ Health"}],[{"text":"📜 Errors"},{"text":"🖥 VPS"}],[{"text":"⚙️ System errors"},{"text":"💳 Payments"}],[{"text":"🚀 Deploy"},{"text":"↩️ Rollback"}]'"$dev_row"'],"resize_keyboard":true,"is_persistent":true}'
         confirm_kb="" # set for one message: a confirmation keyboard
+        reply_to=""   # set for one message: the message id it answers
         pending="" pending_arg="" pending_at=0
 
         # send TEXT: split on line boundaries into messages below Telegram's 4096-character limit
         send() {
-          local dir part kb="$keyboard"
+          local dir part kb="$keyboard" quote=()
           [ "$reply" = "$chat" ] && kb="$owner_keyboard"
           [ -n "$confirm_kb" ] && kb="$confirm_kb"
+          [ -n "$reply_to" ] && quote=(--data-urlencode "reply_parameters={\"message_id\":$reply_to,\"allow_sending_without_reply\":true}")
           dir="$(mktemp -d)"
           printf '%s\n' "$1" | split -C 3500 - "$dir/part."
           for part in "$dir"/part.*; do
             api sendMessage --data-urlencode "chat_id=$reply" --data-urlencode "text=$(cat "$part")" \
-              --data-urlencode "reply_markup=$kb" --data-urlencode "disable_web_page_preview=true" -o /dev/null \
+              --data-urlencode "reply_markup=$kb" --data-urlencode "disable_web_page_preview=true" "''${quote[@]}" -o /dev/null \
               || echo "sendMessage failed" >&2
           done
           rm -rf "$dir"
           confirm_kb=""
+          reply_to=""
+        }
+
+        # --- 🖼 Slideshow (owner only): Telegram media -> Google Drive folder Slideshow, streamed, no copy on disk
+        slide_conf=${slideConf} # rclone remote "slideshow", written by sudo slideshow-setup
+        slide_dir="slideshow:Slideshow"
+        slide_max=$((20 * 1024 * 1024)) # the Bot API's getFile limit
+        rc() { timeout 150 rclone --config "$slide_conf" --cache-dir /tmp/rclone --low-level-retries 3 "$@"; }
+        size_h() { numfmt --to=iec --suffix=B "$1"; }
+        slide_ready() {
+          [ -s "$slide_conf" ] && return 0
+          send "🖼 Google Drive is not connected yet: run sudo slideshow-setup on the server."
+          return 1
+        }
+
+        slide_upload() { # MESSAGE_ID FILE_ID SIZE NAME KIND
+          local msg=$1 fid=$2 size=$3 name=$4 kind=$5 label path ext dest
+          [ "$pending" = slide_clear ] && pending="" # a confirmation to empty the folder no longer covers what is in it
+          label="''${name:-$kind}"
+          [ "$size" -gt 0 ] && label="$label, $(size_h "$size")"
+          reply_to=$msg
+          slide_ready || return 0
+          if [ "$size" -gt "$slide_max" ]; then
+            reply_to=$msg
+            send "⏭ Skipped $label: Telegram lets bots download files up to 20 MB only. Put this one in Drive by hand."
+            return 0
+          fi
+          path="$(api getFile --data-urlencode "file_id=$fid" | jq -r '.result.file_path // empty')" || path=""
+          if [ -z "$path" ]; then
+            reply_to=$msg
+            send "⏭ Skipped $label: Telegram did not hand it over (bots can download files up to 20 MB only)."
+            return 0
+          fi
+          ext=""
+          [[ "$path" == *.* ]] && ext=".''${path##*.}"
+          dest="$(date +%Y%m%d-%H%M%S)_''${msg}_''${name:-$kind$ext}" # time + message id: names sort in the order sent
+          systemd-notify WATCHDOG=1 || true
+          if printf 'url = "https://api.telegram.org/file/bot%s/%s"\n' "$token" "$path" | curl -K - -fsS --max-time 120 \
+            | rc rcat "$slide_dir/$dest"; then
+            echo "slideshow: uploaded $dest"
+            api setMessageReaction --data-urlencode "chat_id=$reply" --data "message_id=$msg" \
+              --data-urlencode 'reaction=[{"type":"emoji","emoji":"👍"}]' -o /dev/null || true
+          else
+            rc deletefile "$slide_dir/$dest" </dev/null >/dev/null 2>&1 || true # no half file left behind
+            reply_to=$msg
+            send "⚠️ Could not put $label in Drive. Forward it again."
+          fi
+          reply_to=""
+        }
+
+        slide_count() { # prints "FILES BYTES", or nothing when Drive cannot be read
+          rc size --json "$slide_dir" </dev/null 2>/dev/null | jq -r '"\(.count) \(.bytes)"' || true
+        }
+        show_slideshow() {
+          local n bytes
+          slide_ready || return 0
+          read -r n bytes <<<"$(slide_count)" || true
+          if [ -z "''${n:-}" ]; then
+            send "⚠️ Could not read the Drive folder Slideshow."
+          else
+            send "🖼 Drive folder Slideshow: $n files, $(size_h "$bytes"). Forward photos, videos, round videos or files to add more (up to 20 MB each); /slideshow_clear empties it."
+          fi
+        }
+        offer_slide_clear() {
+          local n bytes
+          slide_ready || return 0
+          read -r n bytes <<<"$(slide_count)" || true
+          if [ -z "''${n:-}" ]; then
+            send "⚠️ Could not read the Drive folder Slideshow."
+          elif [ "$n" = 0 ]; then
+            send "🖼 The Drive folder Slideshow is already empty."
+          else
+            ask slide_clear "$n" "✅ Empty Slideshow" "🗑 Empty the Drive folder Slideshow: $n files, $(size_h "$bytes")? They go to Drive's trash (deleted for good after 30 days). Confirm within 3 minutes."
+          fi
         }
 
         # --- deploy controls (owner only); the work runs in systemd units, which report to Telegram themselves
@@ -556,9 +636,10 @@ _: {
             "⚙️ System errors" | /syserrors*) send "$(section_syserrors)" ;;
             "💳 Payments" | /payments*) send "$(legkyi-payments 2>&1)" ;;
             "🚀 Deploy" | /deploy* | "↩️ Rollback" | /rollback* | "✅ Deploy "* | "✅ Roll back to "* | "✖️ Cancel" \
-              | "🧪 Dev up" | /devup* | "🛑 Dev down" | /devdown* | "✅ Start dev" | "✅ Restart dev" | "✅ Stop dev")
+              | "🧪 Dev up" | /devup* | "🛑 Dev down" | /devdown* | "✅ Start dev" | "✅ Restart dev" | "✅ Stop dev" \
+              | /slideshow* | "✅ Empty Slideshow")
               if [ "$reply" != "$chat" ]; then
-                send "Only the owner can deploy, roll back or run dev."
+                send "Only the owner can deploy, roll back, run dev or use the slideshow."
                 return
               fi
               case "$1" in
@@ -592,6 +673,21 @@ _: {
                     send "That confirmation expired. Press 🛑 Dev down again."
                   fi
                   ;;
+                /slideshow_clear* | /slideshowclear*) offer_slide_clear ;;
+                /slideshow*) show_slideshow ;;
+                "✅ Empty Slideshow")
+                  if confirmed slide_clear; then
+                    pending=""
+                    if out="$(rc delete "$slide_dir" </dev/null 2>&1)"; then
+                      send "🗑 Emptied the Drive folder Slideshow ($pending_arg files moved to Drive's trash)."
+                    else
+                      send "⚠️ Emptying Slideshow failed: $(tail -n 3 <<<"$out")"
+                    fi
+                  else
+                    pending=""
+                    send "That confirmation expired (or new files arrived). Send /slideshow_clear again."
+                  fi
+                  ;;
                 "🚀 Deploy" | /deploy*) offer_deploy ;;
                 "↩️ Rollback" | /rollback*) offer_rollback ;;
                 "✅ Deploy "*)
@@ -622,14 +718,14 @@ _: {
               ;;
             /start* | /help* | /menu*)
               owner_help=""
-              [ "$reply" = "$chat" ] && owner_help="; 🚀 Deploy = install the newest Soup release (asks to confirm); ↩️ Rollback = back to the previous build${lib.optionalString dev "; 🧪 Dev up / 🛑 Dev down = start or stop the test copy at dev.<domain> (asks to confirm)"}"
+              [ "$reply" = "$chat" ] && owner_help="; 🚀 Deploy = install the newest Soup release (asks to confirm); ↩️ Rollback = back to the previous build; forward photos, videos, round videos or files (up to 20 MB) = they go to the Google Drive folder Slideshow, /slideshow = what is there, /slideshow_clear = empty it (asks to confirm)${lib.optionalString dev "; 🧪 Dev up / 🛑 Dev down = start or stop the test copy at dev.<domain> (asks to confirm)"}"
               send "Легкий звіт server bot. Press a button: 🩺 Full check = everything; ✅ Health = live checks; 📊 Status = app summary; 📜 Errors = recent app warnings and errors; 🖥 VPS = server resources; ⚙️ System errors = system-wide errors (often harmless noise); 💳 Payments = upcoming payments and running costs$owner_help."
               ;;
             *) send "Unknown command. Use the buttons below." ;;
           esac
         }
 
-        api setMyCommands --data-urlencode 'commands=[{"command":"check","description":"Full check: health, status, VPS, errors"},{"command":"health","description":"Live health checks"},{"command":"status","description":"App status"},{"command":"errors","description":"Recent warnings and errors"},{"command":"vps","description":"Server resources"},{"command":"syserrors","description":"System-wide errors and failed services"},{"command":"payments","description":"Upcoming payments and running costs"},{"command":"deploy","description":"Deploy the newest release (owner)"},{"command":"rollback","description":"Back to the previous build (owner)"}${lib.optionalString dev '',{"command":"devup","description":"Start dev on a copy of the data (owner)"},{"command":"devdown","description":"Stop dev (owner)"}''}]' -o /dev/null || true
+        api setMyCommands --data-urlencode 'commands=[{"command":"check","description":"Full check: health, status, VPS, errors"},{"command":"health","description":"Live health checks"},{"command":"status","description":"App status"},{"command":"errors","description":"Recent warnings and errors"},{"command":"vps","description":"Server resources"},{"command":"syserrors","description":"System-wide errors and failed services"},{"command":"payments","description":"Upcoming payments and running costs"},{"command":"deploy","description":"Deploy the newest release (owner)"},{"command":"rollback","description":"Back to the previous build (owner)"},{"command":"slideshow","description":"Files waiting in the Drive folder Slideshow (owner)"},{"command":"slideshow_clear","description":"Empty the Drive folder Slideshow (owner)"}${lib.optionalString dev '',{"command":"devup","description":"Start dev on a copy of the data (owner)"},{"command":"devdown","description":"Stop dev (owner)"}''}]' -o /dev/null || true
 
         # start after the newest pending update: commands sent while the bot was down are not replayed
         offset="$(api getUpdates --data offset=-1 --data timeout=0 | jq -r '(.result[-1].update_id // -1) + 1')" || offset=0
@@ -641,17 +737,79 @@ _: {
             sleep 5
             continue
           fi
-          while IFS=$'\t' read -r id from text; do
+          # fields split on \x1f (not tab: empty fields must survive read): update, chat, message, text, then the
+          # file of a photo / video / round video / file / GIF / audio / voice: id, size, name, kind
+          while IFS=$'\x1f' read -r id from msg text fid fsize fname kind; do
             offset=$((id + 1))
             if [ -z "$from" ] || [[ "$allowed" != *" $from "* ]]; then
               echo "ignored a message from chat $from" >&2
               continue
             fi
             reply="$from"
+            if [ -n "$fid" ]; then
+              echo "media from $from: $kind ''${fname:-} ($fsize bytes)"
+              if [ "$reply" = "$chat" ]; then
+                slide_upload "$msg" "$fid" "$fsize" "$fname" "$kind"
+              else
+                send "Only the owner can add files to the slideshow."
+              fi
+              continue
+            fi
             echo "command from $from: $text"
             handle "$text"
-          done < <(jq -r '.result[] | [.update_id, (.message.chat.id // "" | tostring), ((.message.text // "") | gsub("[\t\n]"; " "))] | @tsv' <<<"$resp")
+          done < <(jq -r '
+            .result[] | .message as $m
+            | ($m.document // $m.video // $m.video_note // $m.animation // $m.audio // $m.voice // (($m.photo // []) | last) // {}) as $f
+            | [ .update_id, ($m.chat.id // ""), ($m.message_id // 0), (($m.text // "") | gsub("[\t\n\u001f]"; " ")),
+                ($f.file_id // ""), ($f.file_size // 0), (($f.file_name // "") | gsub("[/\\\\\t\n\u001f]"; "_")),
+                (if $m.video_note then "round_video" elif $m.animation then "animation" elif $m.video then "video"
+                 elif $m.photo then "photo" elif $m.audio then "audio" elif $m.voice then "voice"
+                 elif $m.document then "file" else "" end) ]
+            | map(tostring) | join("\u001f")' <<<"$resp")
         done
+      '';
+    };
+
+    # rclone remote "slideshow" (Google Drive, scope drive.file) for the bot's 🖼 Slideshow; in the bot's
+    # writable state dir because rclone writes refreshed tokens back into it
+    slideConf = "/var/lib/legkyi-monitor/slideshow-rclone.conf";
+    slideshowSetup = pkgs.writeShellApplication {
+      name = "slideshow-setup";
+      runtimeInputs = with pkgs; [rclone coreutils systemd];
+      text = ''
+        conf=${slideConf}
+        if [ "$(id -u)" != 0 ]; then
+          echo "Run it as root: sudo slideshow-setup" >&2
+          exit 1
+        fi
+        cat <<'EOF'
+        Connects the Telegram bot to Google Drive: forwarded media go to the folder "Slideshow".
+
+        1. On a computer with a browser run:
+             nix run nixpkgs#rclone -- authorize drive eyJzY29wZSI6ImRyaXZlLmZpbGUifQ
+           (scope drive.file: the server can only see the files it uploads itself, nothing else in your Drive)
+        2. Sign in with the Google account that should get the files and allow access.
+        3. Paste here the token line it prints (it starts with {"access_token").
+        EOF
+        read -r -p "token: " tok
+        case "$tok" in
+          \{*refresh_token*\}) ;;
+          *)
+            echo "That does not look like an rclone token; nothing changed." >&2
+            exit 1
+            ;;
+        esac
+        install -d -m 0700 "$(dirname "$conf")"
+        umask 077
+        printf '[slideshow]\ntype = drive\nscope = drive.file\ntoken = %s\n' "$tok" >"$conf.new"
+        if rclone --config "$conf.new" mkdir slideshow:Slideshow && rclone --config "$conf.new" lsf slideshow:Slideshow >/dev/null; then
+          mv -f "$conf.new" "$conf"
+          echo "Done: the Drive folder Slideshow is ready. Forward media to the bot; /slideshow_clear empties the folder."
+        else
+          rm -f "$conf.new"
+          echo "Google Drive did not accept the token; nothing changed. Run slideshow-setup again." >&2
+          exit 1
+        fi
       '';
     };
 
@@ -667,7 +825,7 @@ _: {
   in {
     options.my.legkyi-monitor.enable = lib.mkEnableOption "Legkyi health checks and Telegram alerts";
     config = lib.mkIf config.my.legkyi-monitor.enable {
-      environment.systemPackages = [health status payments];
+      environment.systemPackages = [health status payments slideshowSetup];
       services.telegram-notify.botUnits = ["legkyi-bot.service"];
       systemd = {
         services = {
