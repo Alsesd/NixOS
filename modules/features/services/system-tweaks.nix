@@ -25,6 +25,9 @@
           enable = true;
           interval = "weekly";
         };
+
+        # bounded logs (the journal had grown to 2.2 GB); same cap as the servers
+        journald.settings.Journal.SystemMaxUse = "1G";
       };
       home-manager.users.${vars.username} = {
         programs.direnv = {
