@@ -71,6 +71,12 @@
       };
       services.gvfs.enable = true;
       # Trash, mounting (flash drives, phones, network)
+      # Home Manager's boot-time activation (no user session yet) runs dconf in
+      # a throwaway D-Bus session. GIO there loaded gvfs, which spawned
+      # gvfsd-fuse on ~/.gvfs; it segfaulted when that session ended and left
+      # a dead FUSE mount in $HOME, so Thunar failed to open the home folder
+      # ("Failed to open directory alsesd"). dconf needs no gvfs: keep GIO local.
+      systemd.services."home-manager-${vars.username}".environment.GIO_USE_VFS = "local";
       services.tumbler.enable = true;
       # Thumbnail generation
       # WebP thumbnails/previews in GTK apps (Thunar, file-roller, pickers).
