@@ -178,11 +178,11 @@ _: {
           report bot FAIL "legkyi-bot.service is $(systemctl is-active legkyi-bot.service || true)"
         fi
 
-        # 9. off-site backup to R2 (once legkyi-backup-setup has run): hourly, alert after 3 hours
+        # 9. off-site backup to R2 (once legkyi-backup-setup has run): every 5 minutes when something changed, at least hourly; alert after 90 minutes
         if [ -e /etc/legkyi-backup/repository ]; then
           if [ -e /var/lib/legkyi-backup/offsite-ok ]; then
             r2age=$(( (now - $(stat -c %Y /var/lib/legkyi-backup/offsite-ok)) / 60 ))
-            if [ "$r2age" -le 180 ]; then report offsite OK "R2 backup $r2age min ago"; else report offsite FAIL "last R2 backup $r2age min ago"; fi
+            if [ "$r2age" -le 90 ]; then report offsite OK "R2 backup $r2age min ago"; else report offsite FAIL "last R2 backup $r2age min ago"; fi
           else
             report offsite FAIL "no successful R2 backup yet"
           fi
