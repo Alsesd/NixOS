@@ -36,6 +36,8 @@ _: {
       runtimeInputs = with pkgs; [coreutils findutils];
       text = ''
         # files restored or copied in by hand become the service's again; app/ stays root's
+        # (the folder too: a restore copied from a root-owned kit used to leave it root's, and the service could not enter)
+        chown legkyi:legkyi ${dir}
         chmod 0700 ${dir}
         find ${dir} -mindepth 1 -path ${dir}/app -prune -o -exec chown -h legkyi:legkyi {} +
         if [ ! -x ${dir}/app/current/legkyi ]; then
@@ -48,6 +50,13 @@ _: {
     # shared by deploy and rollback (runs as root)
     activate = ''
       app=${dir}/app
+      # one deploy, rollback or restore at a time (released when this script ends)
+      exec 9>/run/legkyi-deploy.lock
+      if ! flock -n 9; then
+        echo "Another deploy, rollback or restore is running; try again when it has finished." >&2
+        ${notify} "❌ ''${0##*/}: another deploy, rollback or restore is still running; nothing was done"
+        exit 1
+      fi
       health() {
         for _ in $(seq 1 30); do
           sleep 2
@@ -62,10 +71,11 @@ _: {
       switch() {
         local id=$1 prev
         prev="$(readlink "$app/current" 2>/dev/null || true)"
-        ln -sfn "$id" "$app/.current.new"
-        mv -T "$app/.current.new" "$app/current"
+        ln -sfn "$id" "$app/.current.new" || return 1
+        mv -T "$app/.current.new" "$app/current" || return 1
         echo "Restarting legkyi on $id ..."
-        systemctl restart legkyi.service
+        # a failed restart job (pre-start failure, or cancelled by another restart) must reach the rollback below
+        systemctl restart legkyi.service || true
         if health; then
           echo "OK: $id is live"
           ${notify} -s "🚀 Deployed $id (was ''${prev:-none})"
@@ -76,7 +86,7 @@ _: {
         if [ -n "$prev" ] && [ -x "$app/$prev/legkyi" ]; then
           ln -sfn "$prev" "$app/.current.new"
           mv -T "$app/.current.new" "$app/current"
-          systemctl restart legkyi.service
+          systemctl restart legkyi.service || true
           if health; then
             echo "Rolled back to $prev" >&2
             ${notify} "⚠️ Deploy of $id failed health checks; rolled back to $prev"
@@ -95,7 +105,7 @@ _: {
     deploy = pkgs.writeShellApplication {
       name = "legkyi-deploy";
       # sudo comes from PATH: the setuid wrapper in /run/wrappers/bin
-      runtimeInputs = with pkgs; [go nodejs_22 curl git openssh bash coreutils gnugrep gnused systemd];
+      runtimeInputs = with pkgs; [go nodejs_22 curl git openssh bash coreutils gnugrep gnused systemd util-linux];
       text = ''
         src=${lib.escapeShellArg cfg.sourceDir}
         usage="legkyi-deploy [--latest | --tag TAG | --emergency --ref REF | --binary FILE] [--pull]
@@ -125,10 +135,16 @@ _: {
           exit 1
         fi
         as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
-        step="start" what="the checkout"
+        live() { as_root readlink ${dir}/app/current 2>/dev/null || echo none; }
+        step="start" what="the checkout" before=""
         on_exit() {
-          local rc=$?
-          [ "$rc" -eq 0 ] || as_root ${notify} "❌ Deploy of $what failed at: $step (nothing changed on the server)" || true
+          local rc=$? now state="nothing changed on the server"
+          [ "$rc" -eq 0 ] && return
+          if [ -n "$before" ]; then
+            now="$(live)"
+            if [ "$now" = "$before" ]; then state="the build in place is still $now"; else state="the build in place is now $now, before it was $before"; fi
+          fi
+          as_root ${notify} "❌ Deploy of $what failed at: $step ($state)" || true
         }
         trap on_exit EXIT
 
@@ -167,6 +183,10 @@ _: {
           else
             rev="$version-$short"
           fi
+          step="build (is another deploy building?)"
+          mkdir -p "$HOME/.cache/legkyi-build"
+          exec 8>"$HOME/.cache/legkyi-build/deploy.lock" # the worktree is shared: one build at a time, held until the install is done
+          flock -n 8 || { echo "another legkyi-deploy is still building" >&2; exit 1; }
           step="build"
           wt="$HOME/.cache/legkyi-build/worktree"
           if [ -e "$wt/.git" ]; then
@@ -196,6 +216,7 @@ _: {
         [ -x "$binary" ] || { echo "not an executable: $binary" >&2; exit 1; }
         id="$(date +%Y%m%d-%H%M%S)-$rev"
 
+        before="$(live)"
         step="install (staging check, backups, switch)"
         as_root ${lib.getExe install} "$binary" "$id" "$commit"
       '';
@@ -208,13 +229,16 @@ _: {
     #  3. copy in, switch, verify, roll back on failure; keep the newest 5 builds
     install = pkgs.writeShellApplication {
       name = "legkyi-install";
-      runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils sqlite];
+      runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils sqlite util-linux];
       text = ''
         ${activate}
         binary=$1 id=$2 commit=''${3:-}
 
         if [ -z "''${LEGKYI_SKIP_STAGING:-}" ] && [ -e ${dir}/reports.db ]; then
           echo "== staging check"
+          # a killed deploy (power loss, SIGKILL) could not delete its copy of the live data: do it now (we hold the lock)
+          systemctl stop legkyi-staging.service 2>/dev/null || true
+          rm -rf /var/lib/legkyi-staging.*
           st="$(mktemp -d /var/lib/legkyi-staging.XXXXXX)"
           cleanup() { systemctl stop legkyi-staging.service 2>/dev/null || true; rm -rf "$st"; }
           trap cleanup EXIT
@@ -226,7 +250,8 @@ _: {
             -p User=legkyi -p Group=legkyi -p WorkingDirectory="$st" -p ProtectSystem=strict -p ReadWritePaths="$st" \
             -p ProtectHome=yes -p PrivateTmp=yes -p NoNewPrivileges=yes -p MemoryMax=1G \
             -E LEGKYI_DATA_DIR="$st" -E HOST=127.0.0.1 -E PORT=${toString (cfg.port + 10000)} \
-            -E TUNNEL_ENABLED=0 -E TUNNEL_TOKEN= -E PUBLIC_URL= -E AUTO_UPDATE=0 \
+            -E TUNNEL_ENABLED=0 -E TUNNEL_TOKEN= -E PUBLIC_URL= -E AUTO_UPDATE=0 -E REMINDER_AT=off \
+            -p IPAddressDeny=any -p IPAddressAllow=localhost \
             "$st/legkyi"
           ok=false
           for _ in $(seq 1 45); do
@@ -265,7 +290,12 @@ _: {
         install -d -m 0755 -o root -g root "$app" "$app/$id"
         install -m 0755 -o root -g root "$binary" "$app/$id/legkyi"
         printf 'commit=%s\nbuilt=%s\n' "$commit" "$(date -Is)" >"$app/$id/BUILD"
-        switch "$id"
+        if ! switch "$id"; then
+          # back on the previous build: drop the failed one, or the next rollback would offer it as "previous"
+          live="$(readlink "$app/current")"
+          [ "$live" = "$id" ] || rm -rf "''${app:?}/$id"
+          exit 1
+        fi
         # keep the newest 5 builds, never the live one
         live="$(readlink "$app/current")"
         find "$app" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | tail -n +6 | while read -r old; do
@@ -328,7 +358,7 @@ _: {
 
     rollback = pkgs.writeShellApplication {
       name = "legkyi-rollback";
-      runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils];
+      runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils util-linux];
       text = ''
         if [ "$(id -u)" -ne 0 ]; then exec sudo "$0" "$@"; fi
         ${activate}
@@ -341,6 +371,7 @@ _: {
         if [ -z "$target" ] || [ ! -x "$app/$target/legkyi" ]; then
           echo "No build to roll back to (live: $live). Builds:" >&2
           ls -1 "$app" >&2
+          ${notify} "↩️ Rollback: there is no older build to go back to (live: $live)"
           exit 1
         fi
         switch "$target"
@@ -423,6 +454,7 @@ _: {
         tmpfiles.rules = [
           "d ${dir} 0700 legkyi legkyi - -"
           "d ${dir}/app 0755 root root - -"
+          "R! /var/lib/legkyi-staging.* - - - - -" # at boot: a staging copy of the live data left by a crash
         ];
 
         # The whole app as one unit: started at boot; `systemctl restart|stop legkyi.target` acts on the
@@ -517,6 +549,8 @@ _: {
             wants = ["network-online.target"];
             environment.HOME = "/home/${cfg.deployUser}";
             path = ["/run/wrappers"]; # sudo for the root half
+            # it reports its own failures; a unit left "failed" would keep the monitor alerting after the next good deploy
+            unitConfig.CollectMode = "inactive-or-failed";
             serviceConfig = {
               Type = "oneshot";
               User = cfg.deployUser;
@@ -527,6 +561,7 @@ _: {
           # the bot's ↩️ Rollback (owner only, after a confirmation): back to the previous build
           legkyi-rollback = {
             description = "Легкий звіт: roll back to the previous build";
+            unitConfig.CollectMode = "inactive-or-failed"; # reports its own failures, as legkyi-deploy@
             serviceConfig = {
               Type = "oneshot";
               ExecStart = lib.getExe rollback;

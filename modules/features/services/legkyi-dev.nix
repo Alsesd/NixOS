@@ -243,6 +243,7 @@ _: {
             wants = ["network-online.target"];
             environment.HOME = "/home/${prod.deployUser}";
             path = ["/run/wrappers"]; # sudo for the root half
+            unitConfig.CollectMode = "inactive-or-failed"; # reports its own failures; no lasting "failed units" alert
             serviceConfig = {
               Type = "oneshot";
               User = prod.deployUser;

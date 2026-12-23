@@ -2,7 +2,7 @@
 #
 # Kit (made fresh by legkyi-backup-stage in /var/lib/legkyi-backup/kit):
 #   data/reports.db                consistent online copy of the live DB (sqlite .backup, integrity-checked)
-#   data/.env, secret.key, vapid.key, .tunnel-*   settings (tunnel + Telegram tokens), session/push keys
+#   data/.env, secret.key, vapid.key, .tunnel-*, tunnel/token   settings (tunnel + Telegram tokens), session/push keys
 #   app/legkyi, app/BUILD          the program that was live, and its build id
 #   backup-config/                 R2 repository + access keys (NOT the restic password: you keep that)
 #   RESTORE.md, MANIFEST           how to restore; what is in this kit
@@ -11,6 +11,9 @@
 # kept 48 hourly, 30 daily, 12 weekly, 24 monthly snapshots. Set up once with `sudo legkyi-backup-setup`.
 #   sudo legkyi-backup-snapshots          list snapshots
 #   sudo legkyi-backup-fetch [SNAPSHOT]   download a kit (to copy elsewhere, e.g. your desktop)
+#
+# Every Sunday night legkyi-restore-drill proves that the newest snapshot can really be restored (see below); by hand:
+#   sudo legkyi-restore-drill             production is not touched; the result goes to Telegram
 #
 # Restore: sudo legkyi-restore r2 [SNAPSHOT]  (or a downloaded kit: sudo legkyi-restore /path/to/kit[.tar.gz])
 _: {
@@ -60,6 +63,7 @@ _: {
         # build a fresh kit in ${kit} (atomic: a new folder, then a rename)
         umask 077
         mkdir -p ${state}
+        find ${state} -mindepth 1 -maxdepth 1 -name '.kit.*' -mmin +120 -exec rm -rf {} + # left by a killed run
         new="$(mktemp -d ${state}/.kit.XXXXXX)"
         trap 'rm -rf "$new"' EXIT
         mkdir -p "$new/data" "$new/app" "$new/backup-config"
@@ -71,6 +75,11 @@ _: {
         for f in .env secret.key vapid.key .tunnel-enabled .tunnel-default-applied; do
           [ -e "${data}/$f" ] && cp -p "${data}/$f" "$new/data/$f"
         done
+        # a tunnel token saved on the admin page (instead of TUNNEL_TOKEN in .env)
+        if [ -e ${data}/tunnel/token ]; then
+          mkdir "$new/data/tunnel"
+          cp -p ${data}/tunnel/token "$new/data/tunnel/token"
+        fi
         build="$(readlink ${data}/app/current || true)"
         if [ -n "$build" ] && [ -x "${data}/app/$build/legkyi" ]; then
           cp -p "${data}/app/$build/legkyi" "$new/app/legkyi"
@@ -162,7 +171,7 @@ _: {
 
     restore = pkgs.writeShellApplication {
       name = "legkyi-restore";
-      runtimeInputs = with pkgs; [coreutils restic gnutar gzip curl gnugrep systemd findutils];
+      runtimeInputs = with pkgs; [coreutils restic gnutar gzip curl gnugrep systemd findutils sqlite util-linux];
       text = ''
         if [ "$(id -u)" -ne 0 ]; then exec sudo "$0" "$@"; fi
         src="''${1:-}"
@@ -187,26 +196,39 @@ _: {
           [ -f "$from/$f" ] || { echo "not a restore kit (no $f) in $from" >&2; exit 1; }
         done
         echo "Restoring from $from:"; cat "$from/MANIFEST" 2>/dev/null || true
+        # look before anything is stopped: a damaged kit must not replace the live data
+        check="$(sqlite3 "$from/data/reports.db" 'PRAGMA integrity_check;')" || true
+        [ "$check" = ok ] || { echo "the kit's database failed its integrity check, nothing was changed: $check" >&2; exit 1; }
+
+        exec 9>/run/legkyi-deploy.lock # shared with legkyi-deploy and legkyi-rollback
+        flock -n 9 || { echo "a deploy or rollback is running; try again when it has finished" >&2; exit 1; }
 
         systemctl stop legkyi.service
+        trap 'rm -rf "$work"; echo "RESTORE INTERRUPTED: legkyi.service is stopped; the previous files are in ''${aside:-${data}}" >&2' EXIT
         ts="$(date +%Y%m%d-%H%M%S)"
         aside=${data}/pre-restore-$ts
         mkdir -p "$aside"
         for f in reports.db reports.db-wal reports.db-shm .env secret.key vapid.key .tunnel-enabled .tunnel-default-applied; do
           [ -e "${data}/$f" ] && mv "${data}/$f" "$aside/"
         done
+        if [ -e ${data}/tunnel/token ]; then mv ${data}/tunnel/token "$aside/tunnel-token"; fi
         cp -a "$from/data/." ${data}/
+        # cp -a also gave the folder itself the kit's owner (root): the service could not enter it
+        chown legkyi:legkyi ${data}
+        chmod 0700 ${data}
         echo "Current data kept in $aside"
 
         if [ -x "$from/app/legkyi" ] && { [ ! -x ${data}/app/current/legkyi ] || [ "''${RESTORE_PROGRAM:-}" = 1 ]; }; then
-          id="restored-$(cat "$from/app/BUILD" 2>/dev/null || echo "$ts")"
+          # the time first: builds are ordered by name (rollback, clean-up)
+          id="$ts-restored-$(cat "$from/app/BUILD" 2>/dev/null || echo unknown)"
           install -d -m 0755 ${data}/app "${data}/app/$id"
           install -m 0755 "$from/app/legkyi" "${data}/app/$id/legkyi"
           ln -sfn "$id" ${data}/app/.current.new && mv -T ${data}/app/.current.new ${data}/app/current
           echo "Program installed as build $id"
         fi
 
-        systemctl start legkyi.service # its pre-start gives the files back to the legkyi user
+        trap 'rm -rf "$work"' EXIT
+        systemctl start legkyi.service || true # its pre-start gives the files back to the legkyi user
         for _ in $(seq 1 30); do
           sleep 2
           if curl -fsS --max-time 3 http://127.0.0.1:${toString app.port}/healthz 2>/dev/null | grep -q '"ok"'; then
@@ -238,13 +260,142 @@ _: {
         echo "Restore it later with: sudo legkyi-restore $out"
       '';
     };
+
+    # Restore drill: a backup nobody has restored is only a hope. Takes the newest off-site snapshot into a temporary
+    # folder, checks the database, starts the program from the kit on it and asks /healthz; then deletes everything.
+    # Production is not touched: other port, its data folder hidden, nothing but localhost reachable, and the kit's
+    # .env, push key and tunnel token are never given to the program (so no tunnel, no push).
+    # restic runs with --no-lock: a drill can never block or fail the hourly backup.
+    drillPort = toString (app.port + 10001);
+    drill = pkgs.writeShellApplication {
+      name = "legkyi-restore-drill";
+      runtimeInputs = with pkgs; [coreutils curl findutils gnugrep gnused restic sqlite systemd util-linux];
+      text = ''
+        if [ "$(id -u)" -ne 0 ]; then exec sudo "$0" "$@"; fi
+        exec 9>/run/legkyi-restore-drill.lock
+        flock -n 9 || { echo "a restore drill is already running" >&2; exit 1; }
+
+        work="" step="start"
+        cleanup() {
+          systemctl stop legkyi-drill.service 2>/dev/null || true
+          rm -rf /var/lib/legkyi-drill.* # this run's folder and any a killed run left: they hold a copy of the live data
+        }
+        on_exit() {
+          local rc=$?
+          cleanup
+          [ "$rc" -eq 0 ] || ${notify} "🚨 Restore drill FAILED at: $step. The off-site backup may not be restorable: journalctl -u legkyi-restore-drill"
+        }
+        trap on_exit EXIT
+        cleanup
+        work="$(mktemp -d /var/lib/legkyi-drill.XXXXXX)"
+
+        step="free disk space (needs 2 GB)"
+        [ "$(df --output=avail -k "$work" | tail -n1)" -gt 2097152 ]
+
+        ${restic-env}
+        step="download of the newest snapshot"
+        for try in 1 2 3; do # without a lock a prune can remove a file under us: try again
+          if restic --no-lock --no-cache restore latest --tag legkyi --host ${config.networking.hostName} --target "$work/r2" --include ${kit}; then break; fi
+          [ "$try" -lt 3 ]
+          rm -rf "$work/r2"
+          sleep 60
+        done
+        from="$work/r2${kit}"
+        step="check of the whole repository (structure, and a tenth of the stored data read back)"
+        restic --no-lock --no-cache check --read-data-subset=10%
+
+        step="contents of the kit"
+        for f in MANIFEST data/reports.db data/.env data/secret.key app/legkyi app/BUILD; do
+          [ -s "$from/$f" ] || { echo "missing or empty in the kit: $f" >&2; exit 1; }
+        done
+        created="$(sed -n 's/^created: //p' "$from/MANIFEST")"
+        age_h=$((($(date +%s) - $(date -d "$created" +%s)) / 3600))
+        step="age of the newest snapshot ($age_h h, created $created)"
+        [ "$age_h" -le 6 ]
+
+        step="database checksum against the MANIFEST"
+        [ "$(sha256sum "$from/data/reports.db" | cut -d' ' -f1)" = "$(sed -n 's/^db_sha256: //p' "$from/MANIFEST")" ]
+        step="PRAGMA integrity_check"
+        check="$(sqlite3 "$from/data/reports.db" 'PRAGMA integrity_check;')"
+        [ "$check" = ok ] || { echo "$check" >&2; exit 1; }
+        step="contents of the database"
+        users="$(sqlite3 "$from/data/reports.db" 'SELECT count(*) FROM users;')"
+        reports="$(sqlite3 "$from/data/reports.db" 'SELECT count(*) FROM reports;')"
+        [ "$users" -gt 0 ]
+
+        step="start of the program from the kit"
+        run="$work/run"
+        mkdir "$run"
+        mv "$from/data/reports.db" "$from/data/secret.key" "$run/"
+        install -m 0755 "$from/app/legkyi" "$run/legkyi"
+        build="$(cat "$from/app/BUILD")"
+        size="$(du -h "$run/reports.db" | cut -f1)"
+        rm -rf "$work/r2" # the kit's settings and keys are not needed any more
+        chmod 0711 "$work"
+        chown -R legkyi:legkyi "$run"
+        chmod 0700 "$run"
+        systemctl reset-failed legkyi-drill.service 2>/dev/null || true
+        systemd-run --quiet --unit=legkyi-drill --collect \
+          -p User=legkyi -p Group=legkyi -p WorkingDirectory="$run" -p ProtectSystem=strict -p ReadWritePaths="$run" \
+          -p InaccessiblePaths=${data} -p InaccessiblePaths=${state} -p ProtectHome=yes -p PrivateTmp=yes \
+          -p NoNewPrivileges=yes -p UMask=0077 -p MemoryMax=1G -p RuntimeMaxSec=10min \
+          -p IPAddressDeny=any -p IPAddressAllow=localhost \
+          -E LEGKYI_DATA_DIR="$run" -E HOST=127.0.0.1 -E PORT=${drillPort} \
+          -E TUNNEL_ENABLED=0 -E TUNNEL_TOKEN= -E PUBLIC_URL= -E AUTO_UPDATE=0 -E REMINDER_AT=off \
+          "$run/legkyi"
+        ok=false
+        for _ in $(seq 1 45); do
+          sleep 2
+          if curl -fsS --max-time 3 http://127.0.0.1:${drillPort}/healthz 2>/dev/null | grep -q '"ok"'; then ok=true; break; fi
+          systemctl is-active --quiet legkyi-drill.service || break
+        done
+        if ! $ok; then
+          journalctl -u legkyi-drill.service -n 30 --no-pager -o cat >&2 || true
+          exit 1
+        fi
+
+        step="deleting the temporary copy"
+        cleanup
+        [ ! -e "$work" ]
+        touch ${state}/drill-ok
+        msg="🧯 Restore drill OK: the snapshot of $created restores. Database $size, integrity ok, $users users, $reports reports; build $build started on it. The copy is deleted."
+        echo "$msg"
+        ${notify} -s "$msg"
+      '';
+    };
   in {
     options.my.legkyi-backup.enable = lib.mkEnableOption "hourly restic backup of Legkyi to R2";
     config = lib.mkIf config.my.legkyi-backup.enable {
-      environment.systemPackages = [stage setup snapshots fetch restore];
+      environment.systemPackages = [stage setup snapshots fetch restore drill];
 
       systemd = {
-        tmpfiles.rules = ["d ${state} 0700 root root - -"];
+        tmpfiles.rules = [
+          "d ${state} 0700 root root - -"
+          "R! /var/lib/legkyi-drill.* - - - - -" # at boot: a copy of the data left by a drill that was cut off
+        ];
+        services.legkyi-restore-drill = {
+          description = "Легкий звіт: prove that the newest off-site backup can be restored";
+          after = ["network-online.target"];
+          wants = ["network-online.target"];
+          unitConfig = {
+            ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
+            CollectMode = "inactive-or-failed"; # it reports its own failures; the monitor watches drill-ok
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = lib.getExe drill;
+            TimeoutStartSec = "30min";
+            Nice = 10;
+            IOSchedulingClass = "idle";
+          };
+        };
+        timers.legkyi-restore-drill = {
+          wantedBy = ["timers.target"];
+          timerConfig = {
+            OnCalendar = "Sun *-*-* 04:30:00"; # between two hourly backups
+            Persistent = true;
+          };
+        };
         services.restic-backups-legkyi = {
           # not set up yet: skip quietly instead of failing every hour
           unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
