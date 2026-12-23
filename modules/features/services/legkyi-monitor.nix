@@ -1,7 +1,8 @@
 # Health checks for the Легкий звіт server, with Telegram alerts (needs telegram-notify).
 #
 # Every minute: the service, /healthz on 127.0.0.1, the Cloudflare Tunnel (cloudflared /ready and the
-# public URL from .env), backup freshness, disk, memory, failed systemd units.
+# public URL from .env), backup freshness, the last restore drill, disk, /boot, memory, failed systemd units; and a
+# ping to HEARTBEAT_URL (.env, optional), so an outside service notices when this server is gone.
 # A check alerts after 2 failures in a row (no flapping noise), reminds every 6 hours while it stays
 # broken, and reports the recovery with the outage length. State: /var/lib/legkyi-monitor.
 #
@@ -53,6 +54,13 @@ _: {
 
         dur() { local s=$1; if [ "$s" -ge 3600 ]; then echo "$((s / 3600))h $((s % 3600 / 60))m"; else echo "$((s / 60))m $((s % 60))s"; fi; }
 
+        # Alerts are sent at the very end: with Telegram unreachable one message can take minutes of retries, and the
+        # watchdog below and the state of the other checks must not wait for that (or be lost to the unit's timeout).
+        # On EXIT, so that a check that ends the script early cannot swallow alerts already recorded as sent.
+        queue=()
+        flush() { local m; for m in "''${queue[@]}"; do ${notify} "$m"; done; }
+        trap flush EXIT
+
         # report NAME OK|FAIL DETAIL
         report() {
           local name=$1 status=$2 detail=$3 f="$state/$1" count=0 since=$now alerted=0
@@ -65,7 +73,7 @@ _: {
           [ -f "$f" ] && . "$f"
           if [ "$status" = OK ]; then
             if [ "$alerted" -gt 0 ]; then
-              ${notify} "✅ $name recovered after $(dur $((now - since))). $detail"
+              queue+=("✅ $name recovered after $(dur $((now - since))). $detail")
             fi
             rm -f "$f"
             return
@@ -74,9 +82,9 @@ _: {
           count=$((count + 1))
           if [ "$count" -ge "$threshold" ] && { [ "$alerted" -eq 0 ] || [ $((now - alerted)) -ge "$remind" ]; }; then
             if [ "$alerted" -eq 0 ]; then
-              ${notify} "🚨 $name: $detail"
+              queue+=("🚨 $name: $detail")
             else
-              ${notify} "🚨 still failing for $(dur $((now - since))): $name: $detail"
+              queue+=("🚨 still failing for $(dur $((now - since))): $name: $detail")
             fi
             alerted=$now
           fi
@@ -127,8 +135,8 @@ _: {
           [ $((now - last)) -ge 900 ] || return 0
           case "$(systemctl is-active legkyi.service || true)" in activating | deactivating | reloading) return 0 ;; esac
           echo "$now" > "$state/.healed"
-          ${notify} "♻️ Watchdog: restarting legkyi ($name failed $count checks in a row)"
-          systemctl restart --no-block legkyi.service || ${notify} "🚨 Watchdog could not restart legkyi"
+          queue+=("♻️ Watchdog: restarting legkyi ($name failed $count checks in a row)")
+          systemctl restart --no-block legkyi.service || queue+=("🚨 Watchdog could not restart legkyi")
         }
         heal app 3
         if [ -n "$public_url" ]; then heal tunnel 5; fi
@@ -153,6 +161,11 @@ _: {
         # 5. disk
         use="$(df --output=pcent "$data" | tail -n1 | tr -dc 0-9)"
         if [ "$use" -lt 85 ]; then report disk OK "$use% used"; else report disk FAIL "disk $use% full"; fi
+        # /boot is its own small partition: when it is full, no new system can be installed
+        if [ -d /boot ] && [ "$(stat -c %d /boot)" != "$(stat -c %d /)" ]; then
+          use="$(df --output=pcent /boot | tail -n1 | tr -dc 0-9)"
+          if [ "$use" -lt 85 ]; then report boot OK "/boot $use% used"; else report boot FAIL "/boot $use% full: old system generations need cleaning"; fi
+        fi
 
         # 6. memory
         avail="$(awk '/MemAvailable/{a=$2} /MemTotal/{t=$2} END{print int(a*100/t)}' /proc/meminfo)"
@@ -173,11 +186,24 @@ _: {
           else
             report offsite FAIL "no successful R2 backup yet"
           fi
+          # the weekly restore drill (legkyi-restore-drill): alert when two in a row did not succeed
+          if [ -e /var/lib/legkyi-backup/drill-ok ]; then
+            drill=$(( (now - $(stat -c %Y /var/lib/legkyi-backup/drill-ok)) / 86400 ))
+            if [ "$drill" -le 15 ]; then report drill OK "backup restore proven $drill d ago"; else report drill FAIL "the last successful restore drill was $drill d ago"; fi
+          fi
         fi
 
         # 8. any failed systemd unit
         failed="$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | paste -sd' ' -)"
         if [ -z "$failed" ]; then report units OK "no failed units"; else report units FAIL "failed units: $failed"; fi
+
+        $dry && exit 0
+        # Dead man's switch: an outside service (e.g. healthchecks.io) that alerts when these pings stop, because a
+        # server that is down cannot report itself. Optional: a line HEARTBEAT_URL=https://... in the app's .env.
+        heartbeat="$(envval HEARTBEAT_URL)"
+        if [ -n "$heartbeat" ]; then # on stdin: the address is a secret
+          printf 'url = "%s"\n' "$heartbeat" | curl -K - -fsS -o /dev/null --max-time 10 || echo "heartbeat ping failed" >&2
+        fi
       '';
     };
 
@@ -246,7 +272,7 @@ _: {
             # shellcheck disable=SC1091 # written by legkyi-backup-setup
             . /etc/legkyi-backup/r2.env
             set +a
-            restic --no-cache -r "$(cat /etc/legkyi-backup/repository)" -p /etc/legkyi-backup/password \
+            restic --no-lock --no-cache -r "$(cat /etc/legkyi-backup/repository)" -p /etc/legkyi-backup/password \
               stats --mode raw-data --json 2>/dev/null | grep -oE '"(total_size|snapshots_count)":[0-9]+' | tr -d '"' >"$state/r2.tmp" || true
             if [ -s "$state/r2.tmp" ]; then
               mv "$state/r2.tmp" "$state/r2"
@@ -463,11 +489,12 @@ _: {
         }
 
         dev_state() { # running / starting / off, and the info of a running dev
-          if systemctl is-active --quiet legkyi-dev-up.service; then echo starting
+          # a oneshot unit is "activating" while it runs, which is-active --quiet does not count as active
+          if [ "$(systemctl is-active legkyi-dev-up.service || true)" = activating ]; then echo starting
           elif systemctl is-active --quiet legkyi-dev.service; then echo running
           else echo off; fi
         }
-        dev_info() { sed 's/^ref=/build: /; s/^started=/started: /; s/^copy=/data copied: /' ${devRoot}/info 2>/dev/null || true; }
+        dev_info() { sed 's/^ref=/build: /; s/^started=/started: /' ${devRoot}/info 2>/dev/null || true; }
         offer_dev_up() {
           case "$(dev_state)" in
             starting) send "🧪 Dev is being built and started already. I will report when it is up." ;;
@@ -476,10 +503,10 @@ _: {
                 echo "🧪 Dev is running:"
                 dev_info
                 echo
-                echo "Restart it with the newest dev branch and a FRESH copy of the live data? Everything done in the current dev is lost. Confirm within 3 minutes."
+                echo "Restart it with the newest dev branch? Its test data stays. Confirm within 3 minutes."
               )"
               ;;
-            *) ask dev_up start "✅ Start dev" "🧪 Start dev (the newest dev branch) on a fresh copy of the live data? It is built first (a few minutes), runs at most 8 hours and touches nothing in production. Confirm within 3 minutes." ;;
+            *) ask dev_up start "✅ Start dev" "🧪 Start dev (the newest dev branch) on its test data? It is built first (a few minutes), runs at most 8 hours and touches nothing in production. Confirm within 3 minutes." ;;
           esac
         }
         offer_dev_down() {
@@ -490,7 +517,7 @@ _: {
               echo "🛑 Stop dev?"
               dev_info
               echo
-              echo "Its copy of the data is deleted. Confirm within 3 minutes."
+              echo "Its test data stays. Confirm within 3 minutes."
             )"
           fi
         }
@@ -587,7 +614,7 @@ _: {
                   pending=""
                   if [ "$pending_was" = dev_down ] && [ $(($(date +%s) - pending_at)) -le 180 ]; then
                     systemctl start --no-block legkyi-dev-down.service
-                    send "🛑 Stopping dev. I will confirm when its copy is deleted."
+                    send "🛑 Stopping dev. I will confirm when it is down."
                   else
                     send "That confirmation expired. Press 🛑 Dev down again."
                   fi
@@ -622,14 +649,14 @@ _: {
               ;;
             /start* | /help* | /menu*)
               owner_help=""
-              [ "$reply" = "$chat" ] && owner_help="; 🚀 Deploy = install the newest Soup release (asks to confirm); ↩️ Rollback = back to the previous build${lib.optionalString dev "; 🧪 Dev up / 🛑 Dev down = start or stop the test copy at dev.<domain> (asks to confirm)"}"
+              [ "$reply" = "$chat" ] && owner_help="; 🚀 Deploy = install the newest Soup release (asks to confirm); ↩️ Rollback = back to the previous build${lib.optionalString dev "; 🧪 Dev up / 🛑 Dev down = start or stop the dev build (test data) at dev.<domain> (asks to confirm)"}"
               send "Легкий звіт server bot. Press a button: 🩺 Full check = everything; ✅ Health = live checks; 📊 Status = app summary; 📜 Errors = recent app warnings and errors; 🖥 VPS = server resources; ⚙️ System errors = system-wide errors (often harmless noise); 💳 Payments = upcoming payments and running costs$owner_help."
               ;;
             *) send "Unknown command. Use the buttons below." ;;
           esac
         }
 
-        api setMyCommands --data-urlencode 'commands=[{"command":"check","description":"Full check: health, status, VPS, errors"},{"command":"health","description":"Live health checks"},{"command":"status","description":"App status"},{"command":"errors","description":"Recent warnings and errors"},{"command":"vps","description":"Server resources"},{"command":"syserrors","description":"System-wide errors and failed services"},{"command":"payments","description":"Upcoming payments and running costs"},{"command":"deploy","description":"Deploy the newest release (owner)"},{"command":"rollback","description":"Back to the previous build (owner)"}${lib.optionalString dev '',{"command":"devup","description":"Start dev on a copy of the data (owner)"},{"command":"devdown","description":"Stop dev (owner)"}''}]' -o /dev/null || true
+        api setMyCommands --data-urlencode 'commands=[{"command":"check","description":"Full check: health, status, VPS, errors"},{"command":"health","description":"Live health checks"},{"command":"status","description":"App status"},{"command":"errors","description":"Recent warnings and errors"},{"command":"vps","description":"Server resources"},{"command":"syserrors","description":"System-wide errors and failed services"},{"command":"payments","description":"Upcoming payments and running costs"},{"command":"deploy","description":"Deploy the newest release (owner)"},{"command":"rollback","description":"Back to the previous build (owner)"}${lib.optionalString dev '',{"command":"devup","description":"Start dev on test data (owner)"},{"command":"devdown","description":"Stop dev (owner)"}''}]' -o /dev/null || true
 
         # start after the newest pending update: commands sent while the bot was down are not replayed
         offset="$(api getUpdates --data offset=-1 --data timeout=0 | jq -r '(.result[-1].update_id // -1) + 1')" || offset=0
@@ -704,7 +731,7 @@ _: {
               // {
                 Type = "oneshot";
                 ExecStart = lib.getExe health;
-                TimeoutStartSec = "3min";
+                TimeoutStartSec = "15min"; # the checks take under a minute; the rest is for Telegram retries
               };
           };
           legkyi-daily-report = {
