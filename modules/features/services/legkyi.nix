@@ -78,6 +78,7 @@ _: {
         systemctl restart legkyi.service || true
         if health; then
           echo "OK: $id is live"
+          ${notify} -d deploy # an older failure is settled
           ${notify} -s "🚀 Deployed $id (was ''${prev:-none})"
           return 0
         fi
@@ -89,12 +90,12 @@ _: {
           systemctl restart legkyi.service || true
           if health; then
             echo "Rolled back to $prev" >&2
-            ${notify} "⚠️ Deploy of $id failed health checks; rolled back to $prev"
+            ${notify} -k deploy "⚠️ Deploy of $id failed health checks; rolled back to $prev"
           else
-            ${notify} "🚨 Deploy of $id failed AND rollback to $prev is unhealthy"
+            ${notify} -k deploy "🚨 Deploy of $id failed AND rollback to $prev is unhealthy"
           fi
         else
-          ${notify} "🚨 Deploy of $id failed and there is no previous build"
+          ${notify} -k deploy "🚨 Deploy of $id failed and there is no previous build"
         fi
         return 1
       }
@@ -144,7 +145,7 @@ _: {
             now="$(live)"
             if [ "$now" = "$before" ]; then state="the build in place is still $now"; else state="the build in place is now $now, before it was $before"; fi
           fi
-          as_root ${notify} "❌ Deploy of $what failed at: $step ($state)" || true
+          as_root ${notify} -k deploy "❌ Deploy of $what failed at: $step ($state)" || true
         }
         trap on_exit EXIT
 
@@ -173,7 +174,7 @@ _: {
               echo "$what ($commit) is not on origin/main: merge it first, or use --emergency --ref" >&2
               exit 1
             fi
-            as_root ${notify} "⚠️ Emergency deploy of $what: it is not on main yet" || true
+            as_root ${notify} -k deploy "⚠️ Emergency deploy of $what: it is not on main yet" || true
           fi
           short="$(git -C "$src" rev-parse --short "$commit")"
           if [ -z "$version" ]; then
@@ -261,7 +262,7 @@ _: {
           done
           if ! $ok; then
             journalctl -u legkyi-staging.service -n 30 --no-pager -o cat >&2 || true
-            ${notify} "❌ Deploy of $id stopped: the staging check failed (it does not start on a copy of the live data). Production untouched."
+            ${notify} -k deploy "❌ Deploy of $id stopped: the staging check failed (it does not start on a copy of the live data). Production untouched."
             exit 1
           fi
           echo "staging: healthy"
@@ -274,7 +275,7 @@ _: {
         if [ -e ${dir}/reports.db ]; then
           b=${dir}/deploy-backups/before-$id.db
           sqlite3 ${dir}/reports.db ".backup '$b'"
-          [ "$(sqlite3 "$b" 'PRAGMA integrity_check;')" = ok ] || { ${notify} "❌ Deploy of $id stopped: the pre-deploy database copy failed its integrity check"; exit 1; }
+          [ "$(sqlite3 "$b" 'PRAGMA integrity_check;')" = ok ] || { ${notify} -k deploy "❌ Deploy of $id stopped: the pre-deploy database copy failed its integrity check"; exit 1; }
           chown legkyi:legkyi "$b"
           find ${dir}/deploy-backups -maxdepth 1 -name 'before-*.db' -printf '%f\n' | sort -r | tail -n +6 \
             | while read -r old; do rm -f "${dir}/deploy-backups/$old"; done
@@ -282,7 +283,7 @@ _: {
         if [ -z "''${LEGKYI_SKIP_OFFSITE:-}" ] && systemctl cat restic-backups-legkyi.service >/dev/null 2>&1 \
           && [ -e /etc/legkyi-backup/repository ]; then
           if ! systemctl start restic-backups-legkyi.service; then
-            ${notify} "❌ Deploy of $id stopped: the off-site backup before it failed (LEGKYI_SKIP_OFFSITE=1 to deploy anyway)"
+            ${notify} -k deploy "❌ Deploy of $id stopped: the off-site backup before it failed (LEGKYI_SKIP_OFFSITE=1 to deploy anyway)"
             exit 1
           fi
         fi
@@ -344,13 +345,21 @@ _: {
         mv "$out/info.tmp" "$out/info"
         mv "$out/changes.tmp" "$out/changes"
 
+        # a new release is news once
+        if [ -n "$latest_commit" ] && [ "$latest_commit" != "$live_commit" ] && ! grep -qx 'older=yes' "$out/info" \
+          && [ "$(cat "$out/announced" 2>/dev/null || true)" != "$latest" ]; then
+          sudo -n ${notify} -s "🆕 $latest is ready to deploy" || true
+          echo "$latest" >"$out/announced"
+        fi
+
         # a live build that is not on main (an emergency deploy) is a debt: remind once a day
         if [ "$on_main" = no ]; then
           if [ ! -e "$out/reminded" ] || [ $(($(date +%s) - $(stat -c %Y "$out/reminded"))) -gt 79200 ]; then
-            sudo -n ${notify} "⚠️ The live build $live is not on main: open a pull request and merge it, then deploy a tag." || true
+            sudo -n ${notify} -k not-on-main "⚠️ The live build $live is not on main: open a pull request and merge it, then deploy a tag." || true
             touch "$out/reminded"
           fi
         else
+          if [ -e "$out/reminded" ]; then sudo -n ${notify} -d not-on-main || true; fi
           rm -f "$out/reminded"
         fi
       '';
@@ -371,7 +380,7 @@ _: {
         if [ -z "$target" ] || [ ! -x "$app/$target/legkyi" ]; then
           echo "No build to roll back to (live: $live). Builds:" >&2
           ls -1 "$app" >&2
-          ${notify} "↩️ Rollback: there is no older build to go back to (live: $live)"
+          ${notify} -k deploy "↩️ Rollback: there is no older build to go back to (live: $live)"
           exit 1
         fi
         switch "$target"
