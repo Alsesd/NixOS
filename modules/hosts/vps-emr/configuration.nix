@@ -25,8 +25,6 @@ in {
       remote-builders.auto = true; # offload to desktop/laptop, build here only if both are offline
     };
 
-    nixpkgs.config.allowUnfree = true;
-
     environment.systemPackages = with pkgs; [
       git
       tmux

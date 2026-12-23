@@ -12,8 +12,6 @@
       steam.enable = true;
       creamlinux.enable = true;
     };
-
-    nixpkgs.config.allowUnfree = true;
     security.polkit.enable = true;
 
     services = {

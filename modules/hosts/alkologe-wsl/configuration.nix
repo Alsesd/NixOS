@@ -28,8 +28,6 @@
       interop.includePath = false; # keep Windows' PATH out of the Linux shell (see aliases below)
     };
 
-    nixpkgs.config.allowUnfree = true;
-
     # Lets the Zed installed on Windows run its downloaded remote server here
     # ("Open WSL folder"), and other prebuilt Linux binaries.
     programs.nix-ld.enable = true;
