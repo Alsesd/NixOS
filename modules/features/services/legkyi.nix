@@ -24,6 +24,7 @@ _: {
     config,
     lib,
     pkgs,
+    vars,
     ...
   }: let
     cfg = config.services.legkyi;
@@ -396,12 +397,12 @@ _: {
       };
       sourceDir = lib.mkOption {
         type = lib.types.str;
-        default = "/home/alsesd/EasyMourningReport";
+        default = "/home/${vars.username}/EasyMourningReport";
         description = "Git checkout that legkyi-deploy builds.";
       };
       deployUser = lib.mkOption {
         type = lib.types.str;
-        default = "alsesd";
+        default = vars.username;
         description = "Owner of sourceDir: builds run as this user (it needs passwordless sudo for the install half).";
       };
       port = lib.mkOption {

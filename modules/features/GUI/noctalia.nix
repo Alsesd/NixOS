@@ -346,7 +346,7 @@
               allowPanelsOnScreenWithoutBar = true;
               animationDisabled = false;
               animationSpeed = 1;
-              avatarImage = "/home/alsesd/.face";
+              avatarImage = "/home/${vars.username}/.face";
               boxRadiusRatio = 1;
               compactLockScreen = false;
               dimmerOpacity = 0.2;
@@ -450,7 +450,7 @@
               audioSource = "default_output";
               colorRange = "limited";
               copyToClipboard = false;
-              directory = "/home/alsesd/Videos";
+              directory = "/home/${vars.username}/Videos";
               frameRate = 60;
               quality = "very_high";
               showCursor = true;
@@ -574,7 +574,7 @@
             };
 
             wallpaper = {
-              directory = "/home/alsesd/Pictures";
+              directory = "/home/${vars.username}/Pictures";
               enableMultiMonitorDirectories = false;
               enabled = true;
               fillColor = "#${colors.base00}";
