@@ -7,8 +7,8 @@
 #   backup-config/                 R2 repository + access keys (NOT the restic password: you keep that)
 #   RESTORE.md, MANIFEST           how to restore; what is in this kit
 #
-# Every hour the kit goes to Cloudflare R2 with restic (encrypted with YOUR password, deduplicated),
-# kept 48 hourly, 30 daily, 12 weekly, 24 monthly snapshots. Set up once with `sudo legkyi-backup-setup`.
+# Every 5 minutes, when something changed (and at least once an hour), the kit goes to Cloudflare R2 with restic
+# (encrypted with YOUR password before it leaves the server, deduplicated); kept: the last 24, 48 hourly, 30 daily, 12 weekly, 24 monthly snapshots. Set up once with `sudo legkyi-backup-setup`.
 #   sudo legkyi-backup-snapshots          list snapshots
 #   sudo legkyi-backup-fetch [SNAPSHOT]   download a kit (to copy elsewhere, e.g. your desktop)
 #
@@ -147,7 +147,7 @@ _: {
         echo "Running the first backup..."
         systemctl start restic-backups-legkyi.service
         restic snapshots --latest 1
-        echo "Done: backups now run every hour. Store the password somewhere safe (password manager)."
+        echo "Done: backups now run every 5 minutes when something changed. Store the password somewhere safe (password manager)."
       '';
     };
 
@@ -260,6 +260,37 @@ _: {
         echo "Restore it later with: sudo legkyi-restore $out"
       '';
     };
+
+    # ExecCondition of the backup, run every 5 minutes: 0 = back up, 1 = skip quietly. Skips when the last uploaded kit
+    # holds the same database, settings and program and is less than an hour old. Any doubt means a backup.
+    due = pkgs.writeShellApplication {
+      name = "legkyi-backup-due";
+      runtimeInputs = with pkgs; [sqlite coreutils findutils diffutils];
+      text = ''
+        umask 077
+        mkdir -p ${state}
+        find ${state} -mindepth 1 -maxdepth 1 -name '.due.*' -mmin +120 -exec rm -rf {} + # left by a killed run
+        tmp="$(mktemp -d ${state}/.due.XXXXXX)" || exit 0
+        trap 'rm -rf "$tmp"' EXIT
+        sqlite3 ${data}/reports.db ".backup '$tmp/reports.db'" || exit 0
+        {
+          sha256sum <"$tmp/reports.db"
+          readlink ${data}/app/current || true
+          for f in ${data}/.env ${data}/secret.key ${data}/vapid.key ${data}/.tunnel-enabled ${data}/tunnel/token ${conf}/repository; do
+            if [ -e "$f" ]; then sha256sum "$f"; fi
+          done
+        } >"$tmp/print"
+        if cmp -s "$tmp/print" ${state}/uploaded && [ -n "$(find ${state}/offsite-ok -mmin -55 2>/dev/null)" ]; then
+          exit 1
+        fi
+        # taken before the kit is made: a change in between only means one more backup
+        mv "$tmp/print" ${state}/uploading
+      '';
+    };
+    uploaded = pkgs.writeShellScript "legkyi-backup-uploaded" ''
+      if [ -e ${state}/uploading ]; then ${pkgs.coreutils}/bin/mv ${state}/uploading ${state}/uploaded; fi
+      ${pkgs.coreutils}/bin/touch ${state}/offsite-ok
+    '';
 
     # Restore drill: a backup nobody has restored is only a hope. Takes the newest off-site snapshot into a temporary
     # folder, checks the database, starts the program from the kit on it and asks /healthz; then deletes everything.
@@ -392,15 +423,20 @@ _: {
         timers.legkyi-restore-drill = {
           wantedBy = ["timers.target"];
           timerConfig = {
-            OnCalendar = "Sun *-*-* 04:30:00"; # between two hourly backups
+            OnCalendar = "Sun *-*-* 04:32:00";
             Persistent = true;
           };
         };
         services.restic-backups-legkyi = {
-          # not set up yet: skip quietly instead of failing every hour
+          # not set up yet: skip quietly instead of failing every time
           unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
-          onFailure = ["notify-failure@%n.service"];
-          serviceConfig.ExecStartPost = ["${pkgs.coreutils}/bin/touch ${state}/offsite-ok"];
+          # no onFailure: with R2 down it would send a message every 5 minutes. The monitor reports the failed unit once
+          # and alerts when the last good backup is over 90 minutes old.
+          serviceConfig = {
+            ExecCondition = lib.getExe due;
+            ExecStartPost = ["${uploaded}"];
+            TimeoutStartSec = "20min"; # a hung upload must not stop all later ones
+          };
         };
       };
 
@@ -412,10 +448,10 @@ _: {
         backupPrepareCommand = lib.getExe stage;
         paths = [kit];
         extraBackupArgs = ["--tag" "legkyi" "--host" config.networking.hostName];
-        pruneOpts = ["--keep-hourly 48" "--keep-daily 30" "--keep-weekly 12" "--keep-monthly 24"];
+        pruneOpts = ["--keep-last 24" "--keep-hourly 48" "--keep-daily 30" "--keep-weekly 12" "--keep-monthly 24"];
         timerConfig = {
-          OnCalendar = "hourly";
-          RandomizedDelaySec = "5min";
+          OnCalendar = "*:0/5";
+          RandomizedDelaySec = "30s";
           Persistent = true;
         };
       };
