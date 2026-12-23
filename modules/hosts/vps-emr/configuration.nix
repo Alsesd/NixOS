@@ -19,7 +19,7 @@ in {
       legkyi-monitor.enable = true;
       legkyi-backup.enable = true;
       legkyi-dev = {
-        enable = true; # legkyi-dev-up / -down / -reset (or the bot), by hand only, on test data only
+        enable = true; # legkyi-dev-up / -down / -reset (or the bot); a new commit on dev starts it too; on test data only
         url = "https://dev.mourningreport.pp.ua";
       };
       remote-builders.auto = true; # offload to desktop/laptop, build here only if both are offline

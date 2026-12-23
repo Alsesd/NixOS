@@ -1,11 +1,13 @@
-# Легкий звіт DEV next to production, started and stopped by hand only (never at boot, never permanent).
+# Легкий звіт DEV next to production: started by hand or, with autoUpdate, by every new commit on the dev branch
+# (never at boot, never permanent: it stops by itself after 8 hours).
 # It runs on TEST DATA ONLY: its own database of invented data, never the live one or a copy of it.
 #
 #   legkyi-dev-up [--ref REF]   build REF (default dev) and start it on the test database
 #   legkyi-dev-down             stop it (the test data stays)
 #   legkyi-dev-reset            stop it and delete the test database (the next up creates fresh test data)
 #   legkyi-dev-status           is it running, which build, since when
-#   Telegram bot (owner's chat):  🧪 Dev up · 🛑 Dev down (each asks for a confirmation)
+#   legkyi-dev-watch            (timer, every 5 minutes) a new commit on dev: build and start it, each commit once
+#   Telegram bot (owner's chat):  🧪 Dev on the card: start, restart, stop (each asks for a confirmation)
 #
 # Everything of dev lives in its own folder /var/lib/legkyi-dev (0755 root):
 #   app/legkyi   the dev program (root-owned: dev cannot modify it)
@@ -48,6 +50,7 @@ _: {
       runtimeInputs = with pkgs; [coreutils];
       text = ''
         rm -f ${root}/info
+        [ -e ${root}/restarting ] && exit 0 # a newer build takes over: "Dev up" is the news
         case "''${SERVICE_RESULT:-success}" in
           success) why="" ;;
           timeout) why=" (8-hour limit reached)" ;;
@@ -64,7 +67,9 @@ _: {
       text = ''
         binary=$1 what=$2
         if systemctl is-active --quiet ${unit}.service; then
-          SERVICE_RESULT=success systemctl stop ${unit}.service || true
+          touch ${root}/restarting
+          systemctl stop ${unit}.service || true
+          rm -f ${root}/restarting
         fi
         systemctl reset-failed ${unit}.service 2>/dev/null || true
 
@@ -99,6 +104,7 @@ _: {
           if curl -fsS --max-time 3 http://127.0.0.1:${toString port}/healthz 2>/dev/null | grep -q '"test_data":"1"'; then
             printf 'ref=%s\nstarted=%s\n' "$what" "$(date '+%Y-%m-%d %H:%M')" >${root}/info
             echo "DEV is up: ${url} on test data$fresh (stops by itself in 8 h; legkyi-dev-down to stop now)"
+            ${notify} -d dev-up || true
             ${notify} -s "🧪 Dev up: $what on test data$fresh — ${url} (stops by itself in 8 h)" || true
             exit 0
           fi
@@ -130,7 +136,7 @@ _: {
         step="start"
         on_exit() {
           local rc=$?
-          [ "$rc" -eq 0 ] || sudo ${notify} "❌ Dev up ($ref) failed at: $step. Production untouched." || true
+          [ "$rc" -eq 0 ] || sudo ${notify} -k dev-up "❌ Dev up ($ref) failed at: $step. Production untouched." || true
         }
         trap on_exit EXIT
         step="git fetch"
@@ -157,6 +163,25 @@ _: {
         (cd "$wt" && LEGKYI_VERSION="dev-$short" GOTOOLCHAIN=local bash scripts/build.sh)
         step="start (test data, health)"
         sudo ${lib.getExe start} "$wt/dist/legkyi" "$ref@$short"
+      '';
+    };
+
+    # A new commit on dev starts legkyi-dev-up, each commit once (a build that fails is not tried again and again).
+    watch = pkgs.writeShellApplication {
+      name = "legkyi-dev-watch";
+      runtimeInputs = with pkgs; [git openssh coreutils systemd];
+      text = ''
+        src=${lib.escapeShellArg prod.sourceDir}
+        seen=/var/lib/legkyi-dev-watch/seen
+        # wait for a running dev build or production deploy: the next round picks the commit up
+        busy="$(systemctl list-units --no-legend --plain --state=activating 'legkyi-dev-up.service' 'legkyi-deploy@*' 'legkyi-rollback.service')"
+        [ -z "$busy" ] || exit 0
+        git -C "$src" fetch -q origin +refs/heads/dev:refs/remotes/origin/dev
+        commit="$(git -C "$src" rev-parse --verify -q refs/remotes/origin/dev)"
+        [ "$(cat "$seen" 2>/dev/null || true)" != "$commit" ] || exit 0
+        echo "$commit" >"$seen"
+        echo "new commit on dev: $commit"
+        /run/wrappers/bin/sudo -n systemctl start --no-block legkyi-dev-up.service
       '';
     };
 
@@ -210,6 +235,11 @@ _: {
   in {
     options.my.legkyi-dev = {
       enable = lib.mkEnableOption "Legkyi DEV tooling (legkyi-dev-up/down/reset and bot buttons: by hand, on test data only)";
+      autoUpdate = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Build and start dev on every new commit of the dev branch (it still stops by itself after 8 hours).";
+      };
       url = lib.mkOption {
         type = lib.types.str;
         default = "";
@@ -251,12 +281,32 @@ _: {
               TimeoutStartSec = "30min";
             };
           };
+          legkyi-dev-watch = lib.mkIf cfg.autoUpdate {
+            description = "Легкий звіт: start the DEV when the dev branch has a new commit";
+            after = ["network-online.target"];
+            wants = ["network-online.target"];
+            environment.HOME = "/home/${prod.deployUser}";
+            serviceConfig = {
+              Type = "oneshot";
+              User = prod.deployUser;
+              StateDirectory = "legkyi-dev-watch";
+              ExecStart = lib.getExe watch;
+              TimeoutStartSec = "2min";
+            };
+          };
           legkyi-dev-down = {
             description = "Легкий звіт: stop the DEV (its test data stays)";
             serviceConfig = {
               Type = "oneshot";
               ExecStart = lib.getExe down;
             };
+          };
+        };
+        timers.legkyi-dev-watch = lib.mkIf cfg.autoUpdate {
+          wantedBy = ["timers.target"];
+          timerConfig = {
+            OnBootSec = "10min";
+            OnUnitInactiveSec = "5min";
           };
         };
       };

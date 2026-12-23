@@ -4,10 +4,11 @@
 # public URL from .env), backup freshness, the last restore drill, disk, /boot, memory, failed systemd units; and a
 # ping to HEARTBEAT_URL (.env, optional), so an outside service notices when this server is gone.
 # A check alerts after 2 failures in a row (no flapping noise), reminds every 6 hours while it stays
-# broken, and reports the recovery with the outage length. State: /var/lib/legkyi-monitor.
+# broken, and is deleted on recovery (the card lists the outage with its length). State: /var/lib/legkyi-monitor.
 #
-# Every day at 09:00: a short status report (silent notification).
-#   legkyi-status        print the same report in the terminal
+# The Telegram bot keeps ONE pinned message in the chat, the card, and edits it: live state, recent news and buttons.
+# Only trouble makes a message of its own (an edit makes no sound). There is no daily report: the card is always there.
+#   legkyi-status        print the status in the terminal
 #   legkyi-health -v     run the checks once and print every result
 _: {
   flake.nixosModules.legkyi-monitor = {
@@ -58,12 +59,36 @@ _: {
         # watchdog below and the state of the other checks must not wait for that (or be lost to the unit's timeout).
         # On EXIT, so that a check that ends the script early cannot swallow alerts already recorded as sent.
         queue=()
-        flush() { local m; for m in "''${queue[@]}"; do ${notify} "$m"; done; }
+        failing="" oks=0
+        flush() {
+          local m kind name
+          if ! $dry; then # what the card shows
+            printf '%s' "$failing" >"$state/failing.new" && mv "$state/failing.new" "$state/failing"
+            echo "$now $oks" >"$state/summary.new" && mv "$state/summary.new" "$state/summary"
+          fi
+          for m in "''${queue[@]}"; do
+            kind="''${m%%|*}" m="''${m#*|}"
+            case "$kind" in
+              news) ${notify} -s "$m" ;;
+              over) ${notify} -d "check-$m" ;;
+              alert:*) name="''${kind#alert:}"; ${notify} -k "check-$name" -b "$(alert_buttons "$name")" "$m" ;;
+              *) ${notify} "$m" ;;
+            esac
+          done
+        }
         trap flush EXIT
+        # the buttons under an alert; legkyi-bot answers them (check_buttons there draws the same ones)
+        alert_buttons() {
+          local log='{"text":"📜 Log","callback_data":"log:'"$1"'"}' mute='{"text":"🔕 Mute for a day","callback_data":"mute:'"$1"'"}'
+          case "$1" in
+            service | app | tunnel | public) echo '{"inline_keyboard":[['"$log"',{"text":"🔁 Restart the app","callback_data":"restart:'"$1"'"}],['"$mute"']]}' ;;
+            *) echo '{"inline_keyboard":[['"$log,$mute"']]}' ;;
+          esac
+        }
 
         # report NAME OK|FAIL DETAIL
         report() {
-          local name=$1 status=$2 detail=$3 f="$state/$1" count=0 since=$now alerted=0
+          local name=$1 status=$2 detail=$3 f="$state/$1" count=0 since=$now alerted=0 muted=0
           $verbose && printf '%-14s %-4s %s\n' "$name" "$status" "$detail"
           if $dry; then
             if [ "$status" = OK ]; then echo "✅ $name: $detail"; else echo "❌ $name: $detail"; fi
@@ -72,19 +97,22 @@ _: {
           # shellcheck disable=SC1090
           [ -f "$f" ] && . "$f"
           if [ "$status" = OK ]; then
+            oks=$((oks + 1))
             if [ "$alerted" -gt 0 ]; then
-              queue+=("✅ $name recovered after $(dur $((now - since))). $detail")
+              queue+=("over|$name" "news|✅ $name recovered after $(dur $((now - since))). $detail")
             fi
             rm -f "$f"
             return
           fi
           [ "$count" -eq 0 ] && since=$now
           count=$((count + 1))
-          if [ "$count" -ge "$threshold" ] && { [ "$alerted" -eq 0 ] || [ $((now - alerted)) -ge "$remind" ]; }; then
+          [ "$count" -ge "$threshold" ] && failing+="$name"$'\t'"$since"$'\t'"$(tr '\n\t' '  ' <<<"$detail")"$'\n'
+          muted="$(cat "$state/mute-$name" 2>/dev/null || echo 0)"
+          if [ "$count" -ge "$threshold" ] && [ "$muted" -le "$now" ] && { [ "$alerted" -eq 0 ] || [ $((now - alerted)) -ge "$remind" ]; }; then
             if [ "$alerted" -eq 0 ]; then
-              queue+=("🚨 $name: $detail")
+              queue+=("alert:$name|🚨 $name: $detail")
             else
-              queue+=("🚨 still failing for $(dur $((now - since))): $name: $detail")
+              queue+=("alert:$name|🚨 still failing for $(dur $((now - since))): $name: $detail")
             fi
             alerted=$now
           fi
@@ -135,8 +163,8 @@ _: {
           [ $((now - last)) -ge 900 ] || return 0
           case "$(systemctl is-active legkyi.service || true)" in activating | deactivating | reloading) return 0 ;; esac
           echo "$now" > "$state/.healed"
-          queue+=("♻️ Watchdog: restarting legkyi ($name failed $count checks in a row)")
-          systemctl restart --no-block legkyi.service || queue+=("🚨 Watchdog could not restart legkyi")
+          queue+=("news|♻️ Watchdog: restarting legkyi ($name failed $count checks in a row)")
+          systemctl restart --no-block legkyi.service || queue+=("ring|🚨 Watchdog could not restart legkyi")
         }
         heal app 3
         if [ -n "$public_url" ]; then heal tunnel 5; fi
@@ -222,9 +250,10 @@ _: {
     # rebuild): one line per bill, "name | a due date YYYY-MM-DD | every N months | amount". The next due date
     # is worked out from that date, so it never needs updating while the bill stays the same.
     # The domain's expiry comes from whois, the R2 usage from restic (refreshed daily, cached).
-    #   legkyi-payments            print the summary (bot: 💳 Payments)
+    #   legkyi-payments            print the summary (bot: 📊 Details)
+    #   legkyi-payments due        only what is due soon, for the card
     #   legkyi-payments refresh    update the whois and R2 figures
-    #   legkyi-payments remind     Telegram reminders: bills 7/3/1/0 days ahead, domain 30/14/7/3/1/0, R2 near paid tier
+    #   legkyi-payments remind     Telegram: a message for bills 1/0 days ahead, the domain 7/3/1/0 and R2 near the paid tier
     payments = pkgs.writeShellApplication {
       name = "legkyi-payments";
       runtimeInputs = with pkgs; [coreutils gnugrep gnused gawk whois restic];
@@ -320,20 +349,33 @@ _: {
             name="$(trim "$name")"; due="$(trim "$due")"; every="$(trim "$every")"; amount="$(trim "$amount")"
             nd="$(next_due "$due" "''${every:-0}")"; left="$(days_to "$nd")"
             case "$left" in
-              7 | 3 | 1) ${notify} "💳 $name: ''${amount:-payment} due $nd (in $left days)" ;;
-              0) ${notify} "💳 $name: ''${amount:-payment} due TODAY ($nd)" ;;
+              1) ${notify} -k "bill-$name" "💳 $name: ''${amount:-payment} due tomorrow ($nd)" ;;
+              0) ${notify} -k "bill-$name" "💳 $name: ''${amount:-payment} due TODAY ($nd)" ;;
             esac
           done < <(bills)
           if [ -s "$state/domain-expiry" ]; then
             exp="$(cat "$state/domain-expiry")"; left="$(days_to "$exp")"
             case "$left" in
-              30 | 14 | 7 | 3 | 1 | 0) ${notify} "🌐 Domain $domain expires $exp (in $left days): renew it at the registrar" ;;
+              7 | 3 | 1 | 0) ${notify} -k domain "🌐 Domain $domain expires $exp (in $left days): renew it at the registrar" ;;
             esac
-            [ "$left" -lt 0 ] && ${notify} "🚨 Domain $domain EXPIRED on $exp"
+            [ "$left" -lt 0 ] && ${notify} -k domain "🚨 Domain $domain EXPIRED on $exp"
           fi
           b="$(r2_bytes)"
-          [ -n "$b" ] && [ "$b" -gt 8000000000 ] && ${notify} "💾 R2 backups use $((b / 1000000)) MB: close to the 10 GB free tier"
+          [ -n "$b" ] && [ "$b" -gt 8000000000 ] && ${notify} -k r2-size "💾 R2 backups use $((b / 1000000)) MB: close to the 10 GB free tier"
           return 0
+        }
+
+        due() {
+          local name due every amount nd left
+          while IFS='|' read -r name due every amount; do
+            name="$(trim "$name")"; due="$(trim "$due")"; every="$(trim "$every")"; amount="$(trim "$amount")"
+            nd="$(next_due "$due" "''${every:-0}")"; left="$(days_to "$nd")"
+            if [ "$left" -ge 0 ] && [ "$left" -le 7 ]; then echo "💳 $name: ''${amount:-payment} in $left d ($nd)"; fi
+          done < <(bills)
+          if [ -s "$state/domain-expiry" ]; then
+            left="$(days_to "$(cat "$state/domain-expiry")")"
+            if [ "$left" -le 30 ]; then echo "🌐 Domain $domain: renew it, $left d left"; fi
+          fi
         }
 
         if [ ! -e "$conf" ] && [ -w "$state" ]; then
@@ -343,6 +385,7 @@ _: {
         case "''${1:-report}" in
           refresh) refresh ;;
           remind) remind ;;
+          due) due ;;
           *) report ;;
         esac
       '';
@@ -366,12 +409,12 @@ _: {
         failed="$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | paste -sd' ' -)"
         ago() { if [ -e "$1" ]; then echo "$(( ($(date +%s) - $(stat -c %Y "$1")) / 60 )) min ago"; else echo never; fi; }
         r2="not set up"; [ -e /etc/legkyi-backup/repository ] && r2="$(ago /var/lib/legkyi-backup/offsite-ok)"
-        bans="$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Currently banned/{gsub(/ /,"",$2); print $2}')"
+        bans="$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Currently banned/{gsub(/ /,"",$2); print $2}')" || bans="?" # fail2ban down must not blank the whole report
         booted="$(readlink /run/booted-system/kernel)"; current="$(readlink /run/current-system/kernel)"
         reboot=""; [ "$booted" != "$current" ] && reboot=$'\n⚠️ New kernel installed: reboot to use it'
 
         cat <<EOF
-        ''${1:-📊 Daily status}
+        ''${1:-📊 Status}
         App: $svc since $started
         Health: $health · public: $public
         Build: $build
@@ -385,20 +428,21 @@ _: {
       '';
     };
 
-    # Interactive Telegram bot: answers ONLY the configured chat (anything else is ignored and logged).
-    # Buttons: 🩺 Full check · 📊 Status · ✅ Health · 📜 Errors · 🖥 VPS · ⚙️ System errors · 💳 Payments,
-    # and for the owner's chat only 🚀 Deploy · ↩️ Rollback (each asks for a confirmation, valid 3 minutes).
-    # (also /check /status /health /errors /vps /syserrors). Full check leaves out the system errors.
-    # Read-only, except the owner's Deploy/Rollback, which start the legkyi-deploy@ / legkyi-rollback units.
+    # Telegram bot: answers ONLY the configured chats (anything else is ignored and logged).
+    # The card is one pinned message that the bot edits: state, news, and the buttons 📊 Details · 📜 Problems ·
+    # 🔄 Check now, for the owner's chat also 🚀 Release (deploy, roll back) and 🧪 Dev. Each opens inside the card and
+    # closes by itself; what starts something asks for a confirmation, valid 3 minutes. Any text (/start) brings the card
+    # down to the bottom of the chat, and the text is deleted. The bot itself is read-only: deploys, rollbacks, restarts
+    # and dev run in their own units.
     # 🖼 Slideshow: photos, videos, round videos and files the OWNER sends or forwards are streamed from
     # Telegram straight into the Google Drive folder "Slideshow" (curl | rclone rcat: nothing lands on disk).
-    # Drive is only a drop-off: /slideshow shows what is there, /slideshow_clear empties it (asks to confirm).
+    # Drive is only a drop-off: /slideshow shows what is there and offers to empty it.
     # Bots can download files up to 20 MB only; a bigger file is skipped and the bot says which one.
     dev = config.my.legkyi-dev.enable or false;
     devRoot = "/var/lib/legkyi-dev";
     bot = pkgs.writeShellApplication {
       name = "legkyi-bot";
-      runtimeInputs = with pkgs; [curl jq coreutils gnugrep gnused gawk systemd procps findutils fail2ban rclone health status payments];
+      runtimeInputs = with pkgs; [curl jq coreutils gnugrep gnused gawk systemd procps findutils fail2ban rclone glibc.bin status payments];
       text = ''
         ${upHuman}
         envfile=${config.services.telegram-notify.envFile}
@@ -428,29 +472,22 @@ _: {
           printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method" | curl -K - -fsS --max-time 70 "$@"
         }
 
-        keyboard='{"keyboard":[[{"text":"🩺 Full check"}],[{"text":"📊 Status"},{"text":"✅ Health"}],[{"text":"📜 Errors"},{"text":"🖥 VPS"}],[{"text":"⚙️ System errors"},{"text":"💳 Payments"}]],"resize_keyboard":true,"is_persistent":true}'
-        # the owner's chat also gets the deploy controls (and 🧪 Dev up · 🛑 Dev down when my.legkyi-dev is on)
-        dev_row='${lib.optionalString dev '',[{"text":"🧪 Dev up"},{"text":"🛑 Dev down"}]''}'
-        owner_keyboard='{"keyboard":[[{"text":"🩺 Full check"}],[{"text":"📊 Status"},{"text":"✅ Health"}],[{"text":"📜 Errors"},{"text":"🖥 VPS"}],[{"text":"⚙️ System errors"},{"text":"💳 Payments"}],[{"text":"🚀 Deploy"},{"text":"↩️ Rollback"}]'"$dev_row"'],"resize_keyboard":true,"is_persistent":true}'
-        confirm_kb="" # set for one message: a confirmation keyboard
+        dev_row="${lib.optionalString dev "yes"}" # 🧪 Dev is offered when my.legkyi-dev is on
         reply_to=""   # set for one message: the message id it answers
-        pending="" pending_arg="" pending_at=0
+        pending="" pending_at=0 # the action waiting for a confirmation
 
-        # send TEXT: split on line boundaries into messages below Telegram's 4096-character limit
+        # send TEXT, about files only (everything else is on the card): split on line boundaries into messages below Telegram's 4096-character limit
         send() {
-          local dir part kb="$keyboard" quote=()
-          [ "$reply" = "$chat" ] && kb="$owner_keyboard"
-          [ -n "$confirm_kb" ] && kb="$confirm_kb"
+          local dir part quote=()
           [ -n "$reply_to" ] && quote=(--data-urlencode "reply_parameters={\"message_id\":$reply_to,\"allow_sending_without_reply\":true}")
           dir="$(mktemp -d)"
           printf '%s\n' "$1" | split -C 3500 - "$dir/part."
           for part in "$dir"/part.*; do
             api sendMessage --data-urlencode "chat_id=$reply" --data-urlencode "text=$(cat "$part")" \
-              --data-urlencode "reply_markup=$kb" --data-urlencode "disable_web_page_preview=true" "''${quote[@]}" -o /dev/null \
+              --data-urlencode 'reply_markup={"inline_keyboard":[[{"text":"🗑 Dismiss","callback_data":"dismiss"}]]}' --data-urlencode "disable_web_page_preview=true" "''${quote[@]}" -o /dev/null \
               || echo "sendMessage failed" >&2
           done
           rm -rf "$dir"
-          confirm_kb=""
           reply_to=""
         }
 
@@ -504,70 +541,6 @@ _: {
         slide_count() { # prints "FILES BYTES", or nothing when Drive cannot be read
           rc size --json "$slide_dir" </dev/null 2>/dev/null | jq -r '"\(.count) \(.bytes)"' || true
         }
-        show_slideshow() {
-          local n bytes
-          slide_ready || return 0
-          read -r n bytes <<<"$(slide_count)" || true
-          if [ -z "''${n:-}" ]; then
-            send "⚠️ Could not read the Drive folder Slideshow."
-          else
-            send "🖼 Drive folder Slideshow: $n files, $(size_h "$bytes"). Forward photos, videos, round videos or files to add more (up to 20 MB each); /slideshow_clear empties it."
-          fi
-        }
-        offer_slide_clear() {
-          local n bytes
-          slide_ready || return 0
-          read -r n bytes <<<"$(slide_count)" || true
-          if [ -z "''${n:-}" ]; then
-            send "⚠️ Could not read the Drive folder Slideshow."
-          elif [ "$n" = 0 ]; then
-            send "🖼 The Drive folder Slideshow is already empty."
-          else
-            ask slide_clear "$n" "✅ Empty Slideshow" "🗑 Empty the Drive folder Slideshow: $n files, $(size_h "$bytes")? They go to Drive's trash (deleted for good after 30 days). Confirm within 3 minutes."
-          fi
-        }
-
-        # --- deploy controls (owner only); the work runs in systemd units, which report to Telegram themselves
-        ask() { # ask ACTION ARG BUTTON TEXT: offer a confirmation button that is valid for 3 minutes
-          pending=$1 pending_arg=$2 pending_at=$(date +%s)
-          confirm_kb="$(jq -cn --arg b "$3" '{keyboard: [[{text: $b}], [{text: "✖️ Cancel"}]], resize_keyboard: true, one_time_keyboard: true}')"
-          send "$4"
-        }
-        confirmed() { [ "$pending" = "$1" ] && [ $(($(date +%s) - pending_at)) -le 180 ]; }
-        offer_deploy() {
-          local info=/var/lib/legkyi-release/info latest live live_commit latest_commit on_main
-          timeout 90 systemctl start legkyi-release-info.service 2>/dev/null || true
-          val() { sed -n "s/^$1=//p" "$info" 2>/dev/null; }
-          latest="$(val latest)" latest_commit="$(val latest_commit)" live="$(val live)" live_commit="$(val live_commit)" on_main="$(val on_main)"
-          if [ -z "$latest" ]; then
-            send "🚀 No Soup tag on main yet: CI tags the next green merge (docs/deployment.md)."
-          elif [ "$(val older)" = yes ]; then
-            send "🚀 The live build ($live) is newer than the newest tag $latest: nothing to deploy."
-          elif [ "$latest_commit" = "$live_commit" ]; then
-            send "🚀 $latest is already live ($live). Nothing to deploy."
-          elif ! [[ "$latest" =~ ^Soup\.V[0-9]+(\.[0-9]+)*$ ]]; then
-            send "🚀 The newest tag '$latest' has an unexpected name; deploy it by hand: legkyi-deploy --tag"
-          else
-            ask deploy "$latest" "✅ Deploy $latest" "$(
-              echo "🚀 Deploy $latest?"
-              echo "Live now: ''${live:-none}$([ "$on_main" = no ] && echo ' (not on main!)')"
-              if [ -s /var/lib/legkyi-release/changes ]; then echo; echo "Changes:"; cat /var/lib/legkyi-release/changes; fi
-              echo
-              echo "Staging check and backups first; automatic rollback if it fails. Confirm within 3 minutes."
-            )"
-          fi
-        }
-        offer_rollback() {
-          local app=${app.dataDir}/app live prev
-          live="$(readlink "$app/current" 2>/dev/null || true)"
-          prev="$(find "$app" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | grep -A1 -x -F "$live" | sed -n 2p || true)"
-          if [ -z "$prev" ]; then
-            send "↩️ No older build to go back to (live: ''${live:-none})."
-          else
-            ask rollback "$prev" "✅ Roll back to $prev" "↩️ Roll back from $live to $prev? Confirm within 3 minutes."
-          fi
-        }
-
         dev_state() { # running / starting / off, and the info of a running dev
           # a oneshot unit is "activating" while it runs, which is-active --quiet does not count as active
           if [ "$(systemctl is-active legkyi-dev-up.service || true)" = activating ]; then echo starting
@@ -575,40 +548,8 @@ _: {
           else echo off; fi
         }
         dev_info() { sed 's/^ref=/build: /; s/^started=/started: /' ${devRoot}/info 2>/dev/null || true; }
-        offer_dev_up() {
-          case "$(dev_state)" in
-            starting) send "🧪 Dev is being built and started already. I will report when it is up." ;;
-            running)
-              ask dev_up restart "✅ Restart dev" "$(
-                echo "🧪 Dev is running:"
-                dev_info
-                echo
-                echo "Restart it with the newest dev branch? Its test data stays. Confirm within 3 minutes."
-              )"
-              ;;
-            *) ask dev_up start "✅ Start dev" "🧪 Start dev (the newest dev branch) on its test data? It is built first (a few minutes), runs at most 8 hours and touches nothing in production. Confirm within 3 minutes." ;;
-          esac
-        }
-        offer_dev_down() {
-          if [ "$(dev_state)" = off ]; then
-            send "🧪 Dev is not running."
-          else
-            ask dev_down stop "✅ Stop dev" "$(
-              echo "🛑 Stop dev?"
-              dev_info
-              echo
-              echo "Its test data stays. Confirm within 3 minutes."
-            )"
-          fi
-        }
-
-        section_health() {
-          echo "🩺 Health check (live)"
-          legkyi-health -n 2>&1
-        }
-
         section_status() {
-          legkyi-status "📊 Status" 2>&1
+          legkyi-status "📊 Status" 2>&1 | sed '/^Host:/,$d' # the host part is in section_vps
         }
 
         section_vps() {
@@ -628,151 +569,393 @@ _: {
           echo "Failed units: ''${failed:-none}"
         }
 
-        section_errors() {
-          echo "📜 App warnings and errors, last 24 h (newest 20):"
-          journalctl -u legkyi.service -p warning --since -24h -n 20 -o short-iso --no-pager -q 2>&1 | cut -c1-300 || true
-          [ -z "$(journalctl -u legkyi.service -p warning --since -24h -n 1 -o cat -q 2>/dev/null)" ] && echo "  none"
+        section_problems() {
+          local u failed name since detail
+          echo "📜 Problems"
+          if [ -s "$state/failing" ]; then
+            while IFS=$'\t' read -r name since detail; do
+              echo "❌ $name since $(date -d "@$since" '+%d.%m %H:%M'): ''${detail:0:300}"
+            done <"$state/failing"
+          else
+            echo "✅ No failing checks"
+          fi
+          failed="$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}')"
+          for u in $failed; do
+            echo
+            echo "❌ $u, last lines:"
+            journalctl -u "$u" -n 5 -o cat --no-pager -q 2>&1 | cut -c1-200
+          done
           echo
-          echo "legkyi.log (last 10 lines):"
-          tail -n 10 ${app.dataDir}/logs/legkyi.log 2>/dev/null | cut -c1-300 || echo "  (empty)"
+          echo "App warnings, last 24 h (newest 8):"
+          journalctl -u legkyi.service -p warning --since -24h -n 8 -o short-iso --no-pager -q 2>&1 | cut -c1-200 || true
+          [ -z "$(journalctl -u legkyi.service -p warning --since -24h -n 1 -o cat -q 2>/dev/null)" ] && echo "none"
+          echo
+          echo "System errors, last 24 h (newest 5; often harmless noise):"
+          journalctl -p err --since -24h -n 5 -o short-iso --no-pager -q 2>&1 | cut -c1-200 || true
+          [ -z "$(journalctl -p err --since -24h -n 1 -o cat -q 2>/dev/null)" ] && echo "none"
+          true
         }
 
-        # system-wide errors: technical, often harmless noise, so a separate button and not part of Full check
-        section_syserrors() {
-          echo "⚙️ System errors, last 24 h (newest 15):"
-          journalctl -p err --since -24h -n 15 -o short-iso --no-pager -q 2>&1 | cut -c1-300 || true
-          [ -z "$(journalctl -p err --since -24h -n 1 -o cat -q 2>/dev/null)" ] && echo "  none"
-          failed="$(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}' | paste -sd' ' -)"
-          if [ -n "$failed" ]; then
-            echo
-            for u in $failed; do
-              echo "❌ $u, last lines:"
-              journalctl -u "$u" -n 8 -o cat --no-pager -q 2>&1 | cut -c1-300
+        # --- the card: one pinned message per chat, edited in place. Every screen opens inside it; without a tap it
+        # goes back to the home screen, which shows the live state. Nothing else is posted, except answers about files.
+        state=${stateDir}
+        feed=/var/lib/telegram-notify/feed
+        cards="$state/cards"
+        mkdir -p "$cards"
+        declare -A screen=() screen_until=() shown=() shown_at=()
+
+        # call METHOD ARGS: like api, but prints Telegram's answer also when it refuses
+        call() {
+          local method=$1
+          shift
+          printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method" | curl -K - -sS --max-time 30 "$@"
+        }
+        # buttons ROW...: a row is "Label=data;Label=data"
+        buttons() {
+          printf '%s\n' "$@" | jq -Rnc '{inline_keyboard: [inputs | select(. != "") | split(";") | map(split("=") | {text: .[0], callback_data: .[1]})]}'
+        }
+        drop() { api deleteMessage --data-urlencode "chat_id=$1" --data "message_id=$2" -o /dev/null 2>/dev/null; }
+
+        # new_card CHAT TEXT BUTTONS: post and pin a card at the bottom of the chat; the old one goes away
+        new_card() {
+          local c=$1 id old
+          old="$(cat "$cards/$c" 2>/dev/null || true)"
+          id="$(call sendMessage --data-urlencode "chat_id=$c" --data-urlencode "text=$2" --data-urlencode "reply_markup=$3" \
+            --data "disable_notification=true" --data "disable_web_page_preview=true" | jq -r '.result.message_id // empty')" || id=""
+          if [ -z "$id" ]; then echo "the card could not be sent to $c" >&2; return 1; fi
+          echo "$id" >"$cards/$c"
+          api pinChatMessage --data-urlencode "chat_id=$c" --data "message_id=$id" --data "disable_notification=true" -o /dev/null 2>/dev/null || true
+          if [ -n "$old" ] && ! drop "$c" "$old"; then # older than 48 h: it cannot be deleted
+            api unpinChatMessage --data-urlencode "chat_id=$c" --data "message_id=$old" -o /dev/null 2>/dev/null || true
+            api editMessageText --data-urlencode "chat_id=$c" --data "message_id=$old" --data-urlencode "text=⬇️ The card moved down." -o /dev/null 2>/dev/null || true
+          fi
+        }
+        # render CHAT TEXT BUTTONS: put it on the card; nothing is sent when it already says so (the clock moves every 5 min)
+        render() {
+          local c=$1 text="''${2:0:3800}" kb=$3 id now resp why
+          now="$(date +%s)"
+          if [ "''${shown[$c]:-}" = "$text$kb" ] && [ $((now - ''${shown_at[$c]:-0})) -lt 300 ]; then return 0; fi
+          id="$(cat "$cards/$c" 2>/dev/null || true)"
+          local full
+          full="$text"$'\n\n'"🕐 $(date '+%d.%m %H:%M')"
+          if [ -n "$id" ]; then
+            resp="$(call editMessageText --data-urlencode "chat_id=$c" --data "message_id=$id" --data-urlencode "text=$full" \
+              --data-urlencode "reply_markup=$kb" --data "disable_web_page_preview=true")" || return 0 # Telegram unreachable: next round
+            why="$(jq -r 'if .ok then "" else (.description // "?") end' <<<"$resp" 2>/dev/null || echo "bad answer")"
+            case "$why" in
+              "" | *"not modified"*) shown[$c]="$text$kb"; shown_at[$c]=$now; return 0 ;;
+              *"message to edit not found"* | *"can't be edited"* | *MESSAGE_ID_INVALID*) ;; # deleted by hand: a new one
+              *) echo "the card in $c was not updated: $why" >&2; return 0 ;;
+            esac
+          fi
+          if new_card "$c" "$full" "$kb"; then shown[$c]="$text$kb"; shown_at[$c]=$now; fi
+        }
+
+        ago() { local s=$1; if [ "$s" -ge 86400 ]; then echo "$((s / 86400)) d"; elif [ "$s" -ge 3600 ]; then echo "$((s / 3600)) h"; else echo "$((s / 60)) min"; fi; }
+        release() { sed -n "s/^$1=//p" /var/lib/legkyi-release/info 2>/dev/null || true; }
+        # the tag that can be deployed now, or nothing
+        new_release() {
+          local latest
+          latest="$(release latest)"
+          if [ -n "$latest" ] && [ "$(release older)" != yes ] && [ "$(release latest_commit)" != "$(release live_commit)" ] \
+            && [[ "$latest" =~ ^Soup\.V[0-9]+(\.[0-9]+)*$ ]]; then echo "$latest"; fi
+        }
+        # work going on now, one line each
+        working() {
+          systemctl list-units --no-legend --plain --state=activating 'legkyi-deploy@*' legkyi-rollback.service legkyi-dev-up.service 2>/dev/null \
+            | awk '{print $1}' | while read -r u; do
+              case "$u" in
+                legkyi-deploy@*) u="''${u#legkyi-deploy@}"; echo "⏳ Deploying ''${u%.service}: staging check, backups, switch" ;;
+                legkyi-rollback*) echo "⏳ Rolling back" ;;
+                legkyi-dev-up*) echo "⏳ Building and starting dev" ;;
+              esac
             done
+        }
+
+        home_text() {
+          local at=0 ok=0 now n name since detail until new live
+          now="$(date +%s)"
+          read -r at ok <"$state/summary" 2>/dev/null || true
+          if [ "''${at:-0}" = 0 ]; then
+            echo "⏳ Waiting for the first health check"
+          elif [ $((now - at)) -gt 600 ]; then
+            echo "⚠️ The health checks have not run for $(ago $((now - at)))"
+          elif [ -s "$state/failing" ]; then
+            n="$(wc -l <"$state/failing")"
+            echo "🚨 Problems: $n"
+          else
+            echo "✅ All $ok checks are fine"
+          fi
+          if [ -s "$state/failing" ]; then
+            while IFS=$'\t' read -r name since detail; do
+              until="$(cat "$state/mute-$name" 2>/dev/null || echo 0)"
+              echo "• $name, $(ago $((now - since)))$([ "$until" -gt "$now" ] && echo " 🔕"): ''${detail:0:200}"
+            done <"$state/failing"
+          fi
+          echo
+          live="$(readlink ${app.dataDir}/app/current 2>/dev/null || echo none)"
+          echo "App: $live"
+          new="$(new_release)"
+          [ -n "$new" ] && echo "🆕 Ready to deploy: $new"
+          if [ -n "$dev_row" ]; then
+            if [ "$(dev_state)" = running ]; then echo "🧪 Dev: $(sed -n 's/^ref=//p' ${devRoot}/info 2>/dev/null)"; else echo "🧪 Dev: off"; fi
+          fi
+          working
+          legkyi-payments due 2>/dev/null || true
+          if [ -s "$feed" ]; then
+            echo
+            echo "Recent"
+            tail -n 6 "$feed" | tac | awk -F'\t' '{t = $2; if (length(t) > 160) t = substr(t, 1, 160) "…"; print strftime("%d.%m %H:%M", $1) " " t}'
+          fi
+        }
+        home_buttons() { # CHAT
+          local new
+          if [ "$1" = "$chat" ]; then
+            new="$(new_release)"
+            buttons "📊 Details=details;📜 Problems=problems" "🚀 Release''${new:+ 🆕}=release''${dev_row:+;🧪 Dev=dev}" "🔄 Check now=refresh"
+          else
+            buttons "📊 Details=details;📜 Problems=problems" "🔄 Check now=refresh"
           fi
         }
 
-        handle() {
-          api sendChatAction --data-urlencode "chat_id=$reply" --data "action=typing" -o /dev/null || true
-          case "$1" in
-            "🩺 Full check" | /check*) send "$(section_health; echo; section_status; echo; section_vps)"; send "$(section_errors)" ;;
-            "📊 Status" | /status*) send "$(section_status)" ;;
-            "✅ Health" | /health*) send "$(section_health)" ;;
-            "📜 Errors" | /errors* | /logs*) send "$(section_errors)" ;;
-            "🖥 VPS" | /vps*) send "$(section_vps)" ;;
-            "⚙️ System errors" | /syserrors*) send "$(section_syserrors)" ;;
-            "💳 Payments" | /payments*) send "$(legkyi-payments 2>&1)" ;;
-            "🚀 Deploy" | /deploy* | "↩️ Rollback" | /rollback* | "✅ Deploy "* | "✅ Roll back to "* | "✖️ Cancel" \
-              | "🧪 Dev up" | /devup* | "🛑 Dev down" | /devdown* | "✅ Start dev" | "✅ Restart dev" | "✅ Stop dev" \
-              | /slideshow* | "✅ Empty Slideshow")
-              if [ "$reply" != "$chat" ]; then
-                send "Only the owner can deploy, roll back, run dev or use the slideshow."
-                return
+        # open CHAT SCREEN TEXT BUTTONS SECONDS: a screen that stays for a while, then home comes back by itself
+        open() {
+          screen[$1]=$2
+          screen_until[$1]=$(($(date +%s) + $5))
+          render "$1" "$3" "$4"
+        }
+        home() { screen[$1]=home; render "$1" "$(home_text)" "$(home_buttons "$1")"; }
+
+        # ask CHAT ACTION BUTTON TEXT: a confirmation, valid for 3 minutes and only for what it says
+        ask() {
+          pending=$2 pending_at=$(date +%s)
+          open "$1" confirm "$4"$'\n\n'"Valid for 3 minutes." "$(buttons "$3=do:$2" "✖️ Cancel=home")" 180
+        }
+
+        show() { # CHAT SCREEN
+          local c=$1 new live prev n bytes
+          case "$2" in
+            details)
+              open "$c" details "⏳ Collecting…" "$(buttons "⬅️ Back=home")" 600
+              open "$c" details "$(section_status; echo; section_vps; echo; legkyi-payments 2>&1)" "$(buttons "⬅️ Back=home")" 600
+              ;;
+            problems)
+              open "$c" problems "$(section_problems)" "$(buttons "🔄 Again=problems;⬅️ Back=home")" 600
+              ;;
+            release)
+              open "$c" release "⏳ Looking for a new release…" "$(buttons "⬅️ Back=home")" 180
+              timeout 90 systemctl start legkyi-release-info.service 2>/dev/null || true
+              new="$(new_release)"
+              live="$(readlink ${app.dataDir}/app/current 2>/dev/null || true)"
+              prev="$(previous_build "$live")"
+              open "$c" release "$(
+                echo "🚀 Release"
+                echo "Live now: ''${live:-none}$([ "$(release on_main)" = no ] && echo ' (not on main!)')"
+                if [ -n "$new" ]; then
+                  echo "New: $new"
+                  if [ -s /var/lib/legkyi-release/changes ]; then echo; echo "Changes:"; cut -c1-200 /var/lib/legkyi-release/changes; fi
+                elif [ -z "$(release latest)" ]; then
+                  echo "No Soup tag on main yet: CI tags the next green merge."
+                elif [ "$(release older)" = yes ]; then
+                  echo "The live build is newer than the newest tag $(release latest)."
+                else
+                  echo "Nothing newer to deploy."
+                fi
+                echo
+                echo "Previous build: ''${prev:-none}"
+              )" "$(buttons "''${new:+🚀 Deploy $new=ask:deploy:$new}" "''${prev:+↩️ Roll back=ask:rollback}" "⬅️ Back=home")" 600
+              ;;
+            dev)
+              case "$(dev_state)" in
+                starting) open "$c" dev "🧪 Dev is being built and started." "$(buttons "⬅️ Back=home")" 60 ;;
+                running) open "$c" dev "$(echo "🧪 Dev is running"; dev_info; echo; echo "It follows the dev branch by itself and stops after 8 hours. Its test data stays.")" \
+                  "$(buttons "🔁 Restart with the newest dev=ask:dev_up" "🛑 Stop=ask:dev_down" "⬅️ Back=home")" 600 ;;
+                *) open "$c" dev "🧪 Dev is off. A new commit on the dev branch starts it by itself." "$(buttons "▶️ Start=ask:dev_up" "⬅️ Back=home")" 600 ;;
+              esac
+              ;;
+            slideshow)
+              slide_ready || return 0
+              read -r n bytes <<<"$(slide_count)" || true
+              if [ -z "''${n:-}" ]; then
+                open "$c" slideshow "⚠️ Could not read the Drive folder Slideshow." "$(buttons "⬅️ Back=home")" 180
+              else
+                open "$c" slideshow "🖼 Drive folder Slideshow: $n files, $(size_h "$bytes")."$'\n'"Forward photos, videos, round videos or files to add more (up to 20 MB each)." \
+                  "$(if [ "$n" = 0 ]; then buttons "⬅️ Back=home"; else buttons "🗑 Empty it=ask:slide_clear;⬅️ Back=home"; fi)" 600
               fi
-              case "$1" in
-                "🧪 Dev up" | /devup* | "🛑 Dev down" | /devdown* | "✅ Start dev" | "✅ Restart dev" | "✅ Stop dev")
-                  if [ -z "$dev_row" ]; then
-                    send "Dev is not set up on this server (my.legkyi-dev)."
-                    return
-                  fi
-                  ;;
-              esac
-              case "$1" in
-                "🧪 Dev up" | /devup*) offer_dev_up ;;
-                "🛑 Dev down" | /devdown*) offer_dev_down ;;
-                "✅ Start dev" | "✅ Restart dev")
-                  pending_was=$pending
-                  pending=""
-                  if [ "$pending_was" = dev_up ] && [ $(($(date +%s) - pending_at)) -le 180 ]; then
-                    systemctl start --no-block legkyi-dev-up.service
-                    send "🧪 Building and starting dev (a few minutes). I will report when it is up."
-                  else
-                    send "That confirmation expired. Press 🧪 Dev up again."
-                  fi
-                  ;;
-                "✅ Stop dev")
-                  pending_was=$pending
-                  pending=""
-                  if [ "$pending_was" = dev_down ] && [ $(($(date +%s) - pending_at)) -le 180 ]; then
-                    systemctl start --no-block legkyi-dev-down.service
-                    send "🛑 Stopping dev. I will confirm when it is down."
-                  else
-                    send "That confirmation expired. Press 🛑 Dev down again."
-                  fi
-                  ;;
-                /slideshow_clear* | /slideshowclear*) offer_slide_clear ;;
-                /slideshow*) show_slideshow ;;
-                "✅ Empty Slideshow")
-                  if confirmed slide_clear; then
-                    pending=""
-                    if out="$(rc delete "$slide_dir" </dev/null 2>&1)"; then
-                      send "🗑 Emptied the Drive folder Slideshow ($pending_arg files moved to Drive's trash)."
-                    else
-                      send "⚠️ Emptying Slideshow failed: $(tail -n 3 <<<"$out")"
-                    fi
-                  else
-                    pending=""
-                    send "That confirmation expired (or new files arrived). Send /slideshow_clear again."
-                  fi
-                  ;;
-                "🚀 Deploy" | /deploy*) offer_deploy ;;
-                "↩️ Rollback" | /rollback*) offer_rollback ;;
-                "✅ Deploy "*)
-                  if confirmed deploy && [ "$1" = "✅ Deploy $pending_arg" ]; then
-                    pending=""
-                    systemctl start --no-block "legkyi-deploy@$pending_arg.service"
-                    send "🚀 Deploying $pending_arg: staging check, backups, switch. I will report the result (a few minutes)."
-                  else
-                    pending=""
-                    send "That confirmation expired. Press 🚀 Deploy again."
-                  fi
-                  ;;
-                "✅ Roll back to "*)
-                  if confirmed rollback && [ "$1" = "✅ Roll back to $pending_arg" ]; then
-                    pending=""
-                    systemctl start --no-block legkyi-rollback.service
-                    send "↩️ Rolling back to $pending_arg. I will report the result."
-                  else
-                    pending=""
-                    send "That confirmation expired. Press ↩️ Rollback again."
-                  fi
-                  ;;
-                *)
-                  pending=""
-                  send "Cancelled."
-                  ;;
-              esac
               ;;
-            /start* | /help* | /menu*)
-              owner_help=""
-              [ "$reply" = "$chat" ] && owner_help="; 🚀 Deploy = install the newest Soup release (asks to confirm); ↩️ Rollback = back to the previous build; forward photos, videos, round videos or files (up to 20 MB) = they go to the Google Drive folder Slideshow, /slideshow = what is there, /slideshow_clear = empty it (asks to confirm)${lib.optionalString dev "; 🧪 Dev up / 🛑 Dev down = start or stop the dev build (test data) at dev.<domain> (asks to confirm)"}"
-              send "Легкий звіт server bot. Press a button: 🩺 Full check = everything; ✅ Health = live checks; 📊 Status = app summary; 📜 Errors = recent app warnings and errors; 🖥 VPS = server resources; ⚙️ System errors = system-wide errors (often harmless noise); 💳 Payments = upcoming payments and running costs$owner_help."
-              ;;
-            *) send "Unknown command. Use the buttons below." ;;
+            *) home "$c" ;;
           esac
         }
 
-        api setMyCommands --data-urlencode 'commands=[{"command":"check","description":"Full check: health, status, VPS, errors"},{"command":"health","description":"Live health checks"},{"command":"status","description":"App status"},{"command":"errors","description":"Recent warnings and errors"},{"command":"vps","description":"Server resources"},{"command":"syserrors","description":"System-wide errors and failed services"},{"command":"payments","description":"Upcoming payments and running costs"},{"command":"deploy","description":"Deploy the newest release (owner)"},{"command":"rollback","description":"Back to the previous build (owner)"},{"command":"slideshow","description":"Files waiting in the Drive folder Slideshow (owner)"},{"command":"slideshow_clear","description":"Empty the Drive folder Slideshow (owner)"}${lib.optionalString dev '',{"command":"devup","description":"Start dev on test data (owner)"},{"command":"devdown","description":"Stop dev (owner)"}''}]' -o /dev/null || true
+        previous_build() { # LIVE
+          [ -n "$1" ] || return 0
+          find ${app.dataDir}/app -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | grep -A1 -x -F "$1" | sed -n 2p || true
+        }
+
+        # what a confirmed button starts; prints the short answer shown over the chat
+        run() {
+          case "$1" in
+            deploy:*) systemctl start --no-block "legkyi-deploy@''${1#deploy:}.service" && echo "Deploying. The card shows how it goes." ;;
+            rollback) systemctl start --no-block legkyi-rollback.service && echo "Rolling back. The card shows how it goes." ;;
+            dev_up) systemctl start --no-block legkyi-dev-up.service && echo "Building dev, a few minutes." ;;
+            dev_down) systemctl start --no-block legkyi-dev-down.service && echo "Stopping dev." ;;
+            slide_clear)
+              if rc delete "$slide_dir" </dev/null >/dev/null 2>&1; then echo "Emptied. The files are in Drive's trash for 30 days."; else echo "Emptying Slideshow failed."; fi
+              ;;
+          esac
+        }
+
+        check_buttons() { # CHECK: the buttons of a health alert, as legkyi-health sends them
+          case "$1" in
+            service | app | tunnel | public) buttons "📜 Log=log:$1;🔁 Restart the app=restart:$1" "🔕 Mute for a day=mute:$1" ;;
+            *) buttons "📜 Log=log:$1;🔕 Mute for a day=mute:$1" ;;
+          esac
+        }
+        check_log() { # CHECK
+          local u
+          case "$1" in
+            units)
+              for u in $(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}'); do
+                echo "$u:"
+                journalctl -u "$u" -n 8 -o cat --no-pager -q 2>&1 | cut -c1-200
+              done
+              ;;
+            offsite | drill) journalctl -u 'legkyi-backup*' -u 'legkyi-restore-drill*' -n 12 -o short-iso --no-pager -q 2>&1 | cut -c1-200 ;;
+            bot) journalctl -u legkyi-bot.service -n 12 -o short-iso --no-pager -q 2>&1 | cut -c1-200 ;;
+            disk | boot) df -h / /boot 2>/dev/null || true ;;
+            memory) ps -eo rss=,comm= --sort=-rss | head -n 8 | awk '{printf "%6.0f MB  %s\n", $1/1024, $2}' ;;
+            *) journalctl -u legkyi.service -n 12 -o short-iso --no-pager -q 2>&1 | cut -c1-200 ;;
+          esac
+        }
+
+        # press CHAT MESSAGE_ID CALLBACK_ID DATA TEXT: a button. Those of an alert change the alert itself, the rest the card.
+        press() {
+          local c=$1 mid=$2 cb=$3 data=$4 text=$5 toast="" name action
+          answer() { api answerCallbackQuery --data-urlencode "callback_query_id=$cb" --data-urlencode "text=$1" -o /dev/null 2>/dev/null || true; }
+          case "$data" in
+            release | dev | slideshow | ask:* | do:* | restart:* | restart! | mute:*)
+              if [ "$c" != "$chat" ]; then answer "Only the owner can do this."; return 0; fi
+              ;;
+          esac
+          case "$data" in
+            do:*)
+              action="''${data#do:}"
+              if [ "$pending" = "$action" ] && [ $(($(date +%s) - pending_at)) -le 180 ]; then toast="$(run "$action")" || toast="It did not start; see 📜 Problems."; else toast="That confirmation expired."; fi
+              pending=""
+              answer "$toast"
+              home "$c"
+              ;;
+            ask:deploy:*)
+              answer ""
+              name="''${data#ask:deploy:}"
+              if [ "$name" != "$(new_release)" ]; then show "$c" release; return 0; fi
+              ask "$c" "deploy:$name" "✅ Deploy $name" "🚀 Deploy $name to production?"$'\n'"Staging check and backups first; it rolls back by itself if the new build is not healthy."
+              ;;
+            ask:rollback) answer ""; ask "$c" rollback "✅ Roll back" "↩️ Roll back to $(previous_build "$(readlink ${app.dataDir}/app/current)")?" ;;
+            ask:dev_up) answer ""; ask "$c" dev_up "✅ Start dev" "🧪 Build and start the newest dev on test data? It takes a few minutes and touches nothing in production." ;;
+            ask:dev_down) answer ""; ask "$c" dev_down "✅ Stop dev" "🛑 Stop dev? Its test data stays." ;;
+            ask:slide_clear) answer ""; ask "$c" slide_clear "✅ Empty Slideshow" "🗑 Empty the Drive folder Slideshow? The files go to Drive's trash (deleted for good after 30 days)." ;;
+            refresh)
+              answer "Checking…"
+              timeout 60 systemctl start legkyi-monitor.service 2>/dev/null || true
+              shown[$c]="" # so that the clock moves too
+              home "$c"
+              ;;
+            dismiss) answer ""; drop "$c" "$mid" || answer "Telegram lets me delete messages for 48 hours only." ;;
+            log:*)
+              answer ""
+              name="''${data#log:}"
+              api editMessageText --data-urlencode "chat_id=$c" --data "message_id=$mid" \
+                --data-urlencode "text=$(sed '/^— log —$/,$d' <<<"$text" | head -c 600)"$'\n'"— log —"$'\n'"$(check_log "$name" | head -c 2800 | iconv -c -f utf-8 -t utf-8)" \
+                --data-urlencode "reply_markup=$(check_buttons "$name")" -o /dev/null || true
+              ;;
+            restart:*)
+              answer ""
+              api editMessageReplyMarkup --data-urlencode "chat_id=$c" --data "message_id=$mid" \
+                --data-urlencode "reply_markup=$(buttons "✅ Restart now=restart!;✖️ Cancel=keep:''${data#restart:}")" -o /dev/null || true
+              ;;
+            restart!)
+              if systemctl restart --no-block legkyi.service; then answer "Restarting the app."; else answer "The restart did not start."; fi
+              api editMessageReplyMarkup --data-urlencode "chat_id=$c" --data "message_id=$mid" --data-urlencode "reply_markup=$(check_buttons app)" -o /dev/null || true
+              ;;
+            keep:*)
+              answer ""
+              api editMessageReplyMarkup --data-urlencode "chat_id=$c" --data "message_id=$mid" --data-urlencode "reply_markup=$(check_buttons "''${data#keep:}")" -o /dev/null || true
+              ;;
+            mute:*)
+              name="''${data#mute:}"
+              if [[ "$name" =~ ^[a-z]+$ ]]; then
+                echo $(($(date +%s) + 86400)) >"$state/mute-$name"
+                answer "Muted for a day. The card still shows it."
+                /run/current-system/sw/bin/telegram-notify -d "check-$name" || true
+                home "$c"
+              fi
+              ;;
+            *) answer ""; show "$c" "$data" ;;
+          esac
+        }
+
+        # any text: the card comes to the bottom of the chat (/slideshow opens that screen on it) and the text goes away
+        handle() { # CHAT MESSAGE_ID TEXT
+          local c=$1 old
+          drop "$c" "$2" || true
+          old="$(cat "$cards/$c" 2>/dev/null || true)"
+          if [ -n "$old" ]; then
+            new_card "$c" "…" '{"inline_keyboard":[]}' || true
+            shown[$c]=""
+          fi
+          if [[ "$3" == /slideshow* ]] && [ "$c" = "$chat" ]; then show "$c" slideshow; else home "$c"; fi
+        }
+
+        api setMyCommands --data-urlencode 'commands=[{"command":"start","description":"Bring the card down"},{"command":"slideshow","description":"Files waiting in the Drive folder Slideshow (owner)"}]' -o /dev/null || true
+        # the big buttons of the old bot stay on the phone until a message takes them away: once per chat
+        for c in $allowed; do
+          if [ ! -e "$cards/$c.no-keyboard" ]; then
+            if mid="$(api sendMessage --data-urlencode "chat_id=$c" --data-urlencode "text=The buttons are on the card now." \
+              --data-urlencode 'reply_markup={"remove_keyboard":true}' --data "disable_notification=true" | jq -r '.result.message_id // empty')" && [ -n "$mid" ]; then
+              touch "$cards/$c.no-keyboard"
+              drop "$c" "$mid" || true
+            fi
+          fi
+        done
 
         # start after the newest pending update: commands sent while the bot was down are not replayed
         offset="$(api getUpdates --data offset=-1 --data timeout=0 | jq -r '(.result[-1].update_id // -1) + 1')" || offset=0
+        for c in $allowed; do home "$c" || true; done
         echo "legkyi-bot listening (chats:$allowed)"
         systemd-notify --ready --status="listening for chats:$allowed" || true
         while true; do
           systemd-notify WATCHDOG=1 || true # every loop (at most ~70 s apart); a hung bot is restarted
-          if ! resp="$(api getUpdates --data "offset=$offset" --data timeout=50 --data-urlencode 'allowed_updates=["message"]')"; then
+          # the card follows: every half minute, every few seconds while something is being deployed or built
+          now="$(date +%s)"
+          for c in $allowed; do
+            if [ "''${screen[$c]:-home}" = home ] || [ "$now" -gt "''${screen_until[$c]:-0}" ]; then home "$c" || true; fi
+          done
+          wait=30
+          [ -n "$(working)" ] && wait=5
+          if ! resp="$(api getUpdates --data "offset=$offset" --data "timeout=$wait" --data-urlencode 'allowed_updates=["message","callback_query"]')"; then
             sleep 5
             continue
           fi
           # fields split on \x1f (not tab: empty fields must survive read): update, chat, message, text, then the
-          # file of a photo / video / round video / file / GIF / audio / voice: id, size, name, kind
-          while IFS=$'\x1f' read -r id from msg text fid fsize fname kind; do
+          # file of a photo / video / round video / file / GIF / audio / voice: id, size, name, kind; then a pressed
+          # button: its id and data (the text is the message it sits under, line breaks as \x1e)
+          while IFS=$'\x1f' read -r id from msg text fid fsize fname kind cb data; do
             offset=$((id + 1))
             if [ -z "$from" ] || [[ "$allowed" != *" $from "* ]]; then
               echo "ignored a message from chat $from" >&2
               continue
             fi
             reply="$from"
+            if [ -n "$cb" ]; then
+              echo "button from $from: $data"
+              press "$from" "$msg" "$cb" "$data" "$(tr '\036' '\n' <<<"$text")" || true
+              continue
+            fi
+            if [ "$kind" = pinned ]; then # "the bot pinned a message"
+              drop "$from" "$msg" || true
+              continue
+            fi
             if [ -n "$fid" ]; then
               echo "media from $from: $kind ''${fname:-} ($fsize bytes)"
               if [ "$reply" = "$chat" ]; then
@@ -782,16 +965,17 @@ _: {
               fi
               continue
             fi
-            echo "command from $from: $text"
-            handle "$text"
+            echo "message from $from"
+            handle "$from" "$msg" "$text" || true
           done < <(jq -r '
-            .result[] | .message as $m
+            .result[] | .callback_query as $q | (.message // $q.message // {}) as $m
             | ($m.document // $m.video // $m.video_note // $m.animation // $m.audio // $m.voice // (($m.photo // []) | last) // {}) as $f
-            | [ .update_id, ($m.chat.id // ""), ($m.message_id // 0), (($m.text // "") | gsub("[\t\n\u001f]"; " ")),
+            | [ .update_id, ($m.chat.id // ""), ($m.message_id // 0), (($m.text // "") | gsub("\n"; "\u001e") | gsub("[\t\u001f]"; " ")),
                 ($f.file_id // ""), ($f.file_size // 0), (($f.file_name // "") | gsub("[/\\\\\t\n\u001f]"; "_")),
                 (if $m.video_note then "round_video" elif $m.animation then "animation" elif $m.video then "video"
                  elif $m.photo then "photo" elif $m.audio then "audio" elif $m.voice then "voice"
-                 elif $m.document then "file" else "" end) ]
+                 elif $m.document then "file" elif $m.pinned_message then "pinned" else "" end),
+                ($q.id // ""), ($q.data // "") ]
             | map(tostring) | join("\u001f")' <<<"$resp")
         done
       '';
@@ -831,7 +1015,7 @@ _: {
         printf '[slideshow]\ntype = drive\nscope = drive.file\ntoken = %s\n' "$tok" >"$conf.new"
         if rclone --config "$conf.new" mkdir slideshow:Slideshow && rclone --config "$conf.new" lsf slideshow:Slideshow >/dev/null; then
           mv -f "$conf.new" "$conf"
-          echo "Done: the Drive folder Slideshow is ready. Forward media to the bot; /slideshow_clear empties the folder."
+          echo "Done: the Drive folder Slideshow is ready. Forward media to the bot; /slideshow shows and empties the folder."
         else
           rm -f "$conf.new"
           echo "Google Drive did not accept the token; nothing changed. Run slideshow-setup again." >&2
@@ -848,12 +1032,16 @@ _: {
       ReadOnlyPaths = [app.dataDir];
       StateDirectory = "legkyi-monitor";
       StateDirectoryMode = "0700";
+      ReadWritePaths = ["-/var/lib/telegram-notify"]; # telegram-notify: the news for the card, the ids of alerts
     };
   in {
     options.my.legkyi-monitor.enable = lib.mkEnableOption "Legkyi health checks and Telegram alerts";
     config = lib.mkIf config.my.legkyi-monitor.enable {
       environment.systemPackages = [health status payments slideshowSetup];
-      services.telegram-notify.botUnits = ["legkyi-bot.service"];
+      services.telegram-notify = {
+        botUnits = ["legkyi-bot.service"];
+        card = true;
+      };
       systemd = {
         services = {
           legkyi-bot = {
@@ -892,15 +1080,6 @@ _: {
                 TimeoutStartSec = "15min"; # the checks take under a minute; the rest is for Telegram retries
               };
           };
-          legkyi-daily-report = {
-            description = "Легкий звіт daily status report";
-            partOf = ["legkyi.target"];
-            after = ["network-online.target"];
-            wants = ["network-online.target"];
-            onFailure = ["notify-failure@%n.service"];
-            script = "{ ${lib.getExe status}; echo; ${lib.getExe payments}; } | ${notify} -s";
-            serviceConfig = sandbox // {Type = "oneshot";};
-          };
           legkyi-payments = {
             description = "Легкий звіт payments: refresh the whois and R2 figures, send due-date reminders";
             partOf = ["legkyi.target"];
@@ -927,19 +1106,11 @@ _: {
               AccuracySec = "10s";
             };
           };
-          legkyi-daily-report = {
-            wantedBy = ["legkyi.target"];
-            partOf = ["legkyi.target"];
-            timerConfig = {
-              OnCalendar = "*-*-* 09:00:00";
-              Persistent = true;
-            };
-          };
           legkyi-payments = {
             wantedBy = ["legkyi.target"];
             partOf = ["legkyi.target"];
             timerConfig = {
-              OnCalendar = "*-*-* 08:50:00"; # before the 09:00 report, which includes the summary
+              OnCalendar = "*-*-* 08:50:00";
               Persistent = true;
             };
           };
