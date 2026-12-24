@@ -18,6 +18,7 @@ in {
       legkyi.enable = true;
       legkyi-monitor.enable = true;
       legkyi-backup.enable = true;
+      legkyi-public-status.enable = true; # one read-only JSON file for the Android widget
       legkyi-dev = {
         enable = true; # legkyi-dev-up / -down / -reset (or the bot); a new commit on dev starts it too; on test data only
         url = "https://dev.mourningreport.pp.ua";
