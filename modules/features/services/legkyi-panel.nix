@@ -3,6 +3,7 @@
 # (HTTPS on the tailnet name, never funnel). tailscaled adds Tailscale-User-Login to every proxied request;
 # only logins listed in /var/lib/legkyi-panel/allowed-logins get in, anything else (no header) gets 403.
 #   sudo legkyi-panel-allow <login>     let a tailnet user in (the file is read on every request)
+#   POST /api/host-report               facts of another machine (the desktop), shown in the card under "hosts"
 #   GET  /api/card                      the home card as JSON (?slideshow=1 adds the Drive folder count)
 #   GET  /api/details, /api/problems    the text of the bot's Details / Problems screens
 #   POST /api/action                    {"name", "arg"?, "confirm"?}: refresh, dev_up, dev_down, mute, deploy,
@@ -45,6 +46,8 @@ _: {
       PORT = int(E("PANEL_PORT", "8300"))
       STATE = E("PANEL_STATE", "${monitorState}")
       ALLOWED = E("PANEL_ALLOWED", "${allowedFile}")
+      HOSTS = E("PANEL_HOSTS", "${panelState}/hosts")
+      HOST_KEYS = ("name", "kernel", "os", "uptime", "load", "cpus", "mem", "disk", "generations", "generation_count", "reboot_needed")
       APP_CURRENT = E("PANEL_APP_CURRENT", "${app.dataDir}/app/current")
       APP_DIR = E("PANEL_APP_DIR", "${app.dataDir}/app")
       RELEASE_INFO = E("PANEL_RELEASE_INFO", "/var/lib/legkyi-release/info")
@@ -242,6 +245,39 @@ _: {
           return h
 
 
+      def reported_hosts():
+          """facts other machines (the desktop) post to /api/host-report, newest first"""
+          out = []
+          try:
+              names = sorted(os.listdir(HOSTS))
+          except OSError:
+              return out
+          for n in names:
+              if not n.endswith(".json"):
+                  continue
+              try:
+                  out.append(json.loads(read(os.path.join(HOSTS, n))))
+              except ValueError:
+                  continue
+          return out
+
+
+      def save_host_report(j):
+          name = j.get("name")
+          if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name):
+              return 400, {"ok": False, "message": "bad host name"}
+          rec = {k: j[k] for k in HOST_KEYS if k in j}
+          if isinstance(rec.get("generations"), list):
+              rec["generations"] = rec["generations"][:8]
+          rec["received_at"] = now()
+          os.makedirs(HOSTS, exist_ok=True)
+          path = os.path.join(HOSTS, name + ".json")
+          with open(path + ".tmp", "w") as fh:
+              json.dump(rec, fh)
+          os.replace(path + ".tmp", path)
+          return 200, {"ok": True}
+
+
       def card(with_slideshow=False):
           failing = failing_list()
           info = kv(RELEASE_INFO)
@@ -271,6 +307,7 @@ _: {
               "payments": [l for l in due.splitlines() if l.strip()] if rc == 0 else [],
               "recent": recent,
               "host": host_info(),
+              "hosts": reported_hosts(),
           }
           if DEV_ENABLED:
               st = dev_state()
@@ -464,18 +501,21 @@ _: {
               u = urlparse(self.path)
               if not self.authorized():
                   return
-              if u.path != "/api/action":
+              if u.path not in ("/api/action", "/api/host-report"):
                   return self.send(404, {"ok": False, "message": "not found"})
               # a browser page on another site cannot send application/json without a preflight we never answer
               if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
                   return self.send(415, {"ok": False, "message": "Content-Type must be application/json"})
               try:
                   n = int(self.headers.get("Content-Length") or 0)
-                  j = json.loads(self.rfile.read(min(n, 8192)) or b"{}")
+                  j = json.loads(self.rfile.read(min(n, 16384)) or b"{}")
                   if not isinstance(j, dict):
                       raise ValueError
               except ValueError:
                   return self.send(400, {"ok": False, "message": "bad JSON"})
+              if u.path == "/api/host-report":
+                  code, obj = save_host_report(j)
+                  return self.send(code, obj)
               arg = j.get("arg")
               self.act(j.get("name"), arg if isinstance(arg, str) else None, j.get("confirm") is True)
 
@@ -559,6 +599,7 @@ _: {
       systemd = {
         tmpfiles.rules = [
           "d ${panelState} 0700 root root -"
+          "d ${panelState}/hosts 0700 root root -"
           "f ${allowedFile} 0600 root root -"
         ];
         services = {
@@ -593,7 +634,7 @@ _: {
               RuntimeDirectoryMode = "0700";
               ReadOnlyPaths = [app.dataDir panelState];
               # mute writes mute-<check> and asks telegram-notify to drop the alert; rclone refreshes its token in its conf
-              ReadWritePaths = [monitorState "-/var/lib/telegram-notify"];
+              ReadWritePaths = [monitorState "-/var/lib/telegram-notify" "${panelState}/hosts"];
               # it listens on a root-only unix socket (no TCP port); outgoing: Google Drive for the slideshow folder
               RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
             };
