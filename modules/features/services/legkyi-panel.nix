@@ -192,6 +192,56 @@ _: {
           return val
 
 
+      def host_info():
+          """fastfetch-like facts about this machine, plus its NixOS generations"""
+          h = {"name": socket.gethostname(), "kernel": os.uname().release}
+          h["os"] = (read("/run/current-system/nixos-version").strip() or None)
+          try:
+              h["uptime"] = int(float(read("/proc/uptime").split()[0]))
+          except (IndexError, ValueError):
+              h["uptime"] = None
+          la = read("/proc/loadavg").split()
+          h["load"] = [float(x) for x in la[:3]] if len(la) >= 3 else None
+          h["cpus"] = os.cpu_count() or 1
+          mem = {}
+          for line in read("/proc/meminfo").splitlines():
+              k, _, v = line.partition(":")
+              if v.strip().endswith("kB"):
+                  mem[k] = int(v.split()[0]) * 1024
+          if mem.get("MemTotal"):
+              h["mem"] = {"used": mem["MemTotal"] - mem.get("MemAvailable", 0), "total": mem["MemTotal"]}
+          try:
+              st = os.statvfs("/")
+              h["disk"] = {"used": (st.f_blocks - st.f_bfree) * st.f_frsize, "total": st.f_blocks * st.f_frsize}
+          except OSError:
+              pass
+          cur = os.path.realpath("/run/current-system")
+          booted = os.path.realpath("/run/booted-system")
+          gens = []
+          base = "/nix/var/nix/profiles"
+          try:
+              names = os.listdir(base)
+          except OSError:
+              names = []
+          for n in names:
+              m = re.fullmatch(r"system-(\d+)-link", n)
+              if not m:
+                  continue
+              p = os.path.join(base, n)
+              target = os.path.realpath(p)
+              try:
+                  when = int(os.lstat(p).st_mtime)
+              except OSError:
+                  continue
+              label = read(os.path.join(target, "nixos-version")).strip() or None
+              gens.append({"n": int(m.group(1)), "at": when, "version": label, "current": target == cur, "booted": target == booted})
+          gens.sort(key=lambda g: g["n"], reverse=True)
+          h["generations"] = gens[:8]
+          h["generation_count"] = len(gens)
+          h["reboot_needed"] = cur != booted and os.path.realpath(os.path.join(cur, "kernel")) != os.path.realpath(os.path.join(booted, "kernel"))
+          return h
+
+
       def card(with_slideshow=False):
           failing = failing_list()
           info = kv(RELEASE_INFO)
@@ -220,6 +270,7 @@ _: {
               "busy": busy_units(),
               "payments": [l for l in due.splitlines() if l.strip()] if rc == 0 else [],
               "recent": recent,
+              "host": host_info(),
           }
           if DEV_ENABLED:
               st = dev_state()
