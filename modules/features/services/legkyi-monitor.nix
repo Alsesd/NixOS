@@ -495,6 +495,7 @@ _: {
         slide_conf=${slideConf} # rclone remote "slideshow", written by sudo slideshow-setup
         slide_dir="slideshow:Slideshow"
         slide_max=$((20 * 1024 * 1024)) # the Bot API's getFile limit
+        slide_warned_at=0 # when the "Drive is not connected" answer was last sent
         rc() { timeout 150 rclone --config "$slide_conf" --cache-dir /tmp/rclone --low-level-retries 3 "$@"; }
         size_h() { numfmt --to=iec --suffix=B "$1"; }
         slide_ready() {
@@ -508,8 +509,15 @@ _: {
           [ "$pending" = slide_clear ] && pending="" # a confirmation to empty the folder no longer covers what is in it
           label="''${name:-$kind}"
           [ "$size" -gt 0 ] && label="$label, $(size_h "$size")"
-          reply_to=$msg
-          slide_ready || return 0
+          if [ ! -s "$slide_conf" ]; then
+            # one warning per batch, not one per forwarded file: at most every 10 minutes
+            if [ $(($(date +%s) - slide_warned_at)) -ge 600 ]; then
+              slide_warned_at=$(date +%s)
+              reply_to=$msg
+              send "🖼 Google Drive is not connected yet: run sudo slideshow-setup on the server. Files sent until then are not saved; forward them again afterwards."
+            fi
+            return 0
+          fi
           if [ "$size" -gt "$slide_max" ]; then
             reply_to=$msg
             send "⏭ Skipped $label: Telegram lets bots download files up to 20 MB only. Put this one in Drive by hand."
@@ -822,6 +830,14 @@ _: {
               ;;
             offsite | drill) journalctl -u 'legkyi-backup*' -u 'legkyi-restore-drill*' -n 12 -o short-iso --no-pager -q 2>&1 | cut -c1-200 ;;
             bot) journalctl -u legkyi-bot.service -n 12 -o short-iso --no-pager -q 2>&1 | cut -c1-200 ;;
+            tunnel | public) # the app runs cloudflared itself and writes its output here, not to the journal
+              if [ -s ${app.dataDir}/tunnel/cloudflared.log ]; then
+                tail -n 12 ${app.dataDir}/tunnel/cloudflared.log | cut -c1-200
+              else
+                echo "no cloudflared log yet; the app's log:"
+                journalctl -u legkyi.service -n 10 -o short-iso --no-pager -q 2>&1 | cut -c1-200
+              fi
+              ;;
             disk | boot) df -h / /boot 2>/dev/null || true ;;
             memory) ps -eo rss=,comm= --sort=-rss | head -n 8 | awk '{printf "%6.0f MB  %s\n", $1/1024, $2}' ;;
             *) journalctl -u legkyi.service -n 12 -o short-iso --no-pager -q 2>&1 | cut -c1-200 ;;
@@ -833,7 +849,7 @@ _: {
           local c=$1 mid=$2 cb=$3 data=$4 text=$5 toast="" name action
           answer() { api answerCallbackQuery --data-urlencode "callback_query_id=$cb" --data-urlencode "text=$1" -o /dev/null 2>/dev/null || true; }
           case "$data" in
-            release | dev | slideshow | ask:* | do:* | restart:* | restart! | mute:*)
+            release | dev | slideshow | ask:* | do:* | restart:* | 'restart!'* | mute:*)
               if [ "$c" != "$chat" ]; then answer "Only the owner can do this."; return 0; fi
               ;;
           esac
@@ -870,16 +886,27 @@ _: {
                 --data-urlencode "reply_markup=$(check_buttons "$name")" -o /dev/null || true
               ;;
             restart:*)
-              answer ""
+              # a confirmation like the card's: valid for 3 minutes, so an old alert cannot restart the app days later
+              answer "Press ✅ Restart now within 3 minutes."
+              name="''${data#restart:}"
+              pending="restart:$name" pending_at=$(date +%s)
               api editMessageReplyMarkup --data-urlencode "chat_id=$c" --data "message_id=$mid" \
-                --data-urlencode "reply_markup=$(buttons "✅ Restart now=restart!;✖️ Cancel=keep:''${data#restart:}")" -o /dev/null || true
+                --data-urlencode "reply_markup=$(buttons "✅ Restart now=restart!:$name;✖️ Cancel=keep:$name")" -o /dev/null || true
               ;;
-            restart!)
-              if systemctl restart --no-block legkyi.service; then answer "Restarting the app."; else answer "The restart did not start."; fi
-              api editMessageReplyMarkup --data-urlencode "chat_id=$c" --data "message_id=$mid" --data-urlencode "reply_markup=$(check_buttons app)" -o /dev/null || true
+            'restart!'*)
+              name="''${data#restart!}" name="''${name#:}" # buttons sent before this change carry no name
+              name="''${name:-app}"
+              if [ "$pending" = "restart:$name" ] && [ $(($(date +%s) - pending_at)) -le 180 ]; then
+                if systemctl restart --no-block legkyi.service; then answer "Restarting the app."; else answer "The restart did not start."; fi
+              else
+                answer "That confirmation expired. Press 🔁 Restart the app again."
+              fi
+              pending=""
+              api editMessageReplyMarkup --data-urlencode "chat_id=$c" --data "message_id=$mid" --data-urlencode "reply_markup=$(check_buttons "$name")" -o /dev/null || true
               ;;
             keep:*)
               answer ""
+              [[ "$pending" == restart:* ]] && pending=""
               api editMessageReplyMarkup --data-urlencode "chat_id=$c" --data "message_id=$mid" --data-urlencode "reply_markup=$(check_buttons "''${data#keep:}")" -o /dev/null || true
               ;;
             mute:*)
@@ -907,7 +934,19 @@ _: {
           if [[ "$3" == /slideshow* ]] && [ "$c" = "$chat" ]; then show "$c" slideshow; else home "$c"; fi
         }
 
-        api setMyCommands --data-urlencode 'commands=[{"command":"start","description":"Bring the card down"},{"command":"slideshow","description":"Files waiting in the Drive folder Slideshow (owner)"}]' -o /dev/null || true
+        # The bot's face, set on every start (so BotFather's /setcommands, /setdescription and /setabouttext are
+        # overwritten here; only the picture is BotFather's). Strangers see an infrastructure bot with nothing for them.
+        api setMyDescription --data-urlencode "description=$(printf '%s\n' \
+          "🛠 Infrastructure bot." \
+          "It does nothing for anyone, and it shouldn't bother you." \
+          "If you know, you know.")" -o /dev/null || true
+        api setMyShortDescription --data-urlencode "short_description=Infrastructure bot. Does nothing for anyone. IYKYK." -o /dev/null || true
+        # /start for every chat; /slideshow only in the owner's chat, where it does something
+        api setMyCommands --data-urlencode 'commands=[{"command":"start","description":"Bring the card down"}]' -o /dev/null || true
+        if scope="$(jq -nc --arg c "$chat" '{type: "chat", chat_id: ($c | tonumber)}' 2>/dev/null)"; then
+          api setMyCommands --data-urlencode "scope=$scope" \
+            --data-urlencode 'commands=[{"command":"start","description":"Bring the card down"},{"command":"slideshow","description":"Files waiting in the Drive folder Slideshow"}]' -o /dev/null || true
+        fi
         # the big buttons of the old bot stay on the phone until a message takes them away: once per chat
         for c in $allowed; do
           if [ ! -e "$cards/$c.no-keyboard" ]; then
