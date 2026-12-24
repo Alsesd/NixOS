@@ -435,8 +435,10 @@ _: {
     # down to the bottom of the chat, and the text is deleted. The bot itself is read-only: deploys, rollbacks, restarts
     # and dev run in their own units.
     # 🖼 Slideshow: photos, videos, round videos and files the OWNER sends or forwards are streamed from
-    # Telegram straight into the Google Drive folder "Slideshow" (curl | rclone rcat: nothing lands on disk).
-    # Drive is only a drop-off: /slideshow shows what is there and offers to empty it.
+    # Telegram straight into the Google Drive folder "Slideshow" (curl | rclone rcat: nothing lands on disk), one
+    # subfolder per case. The case is the one set with /case NAME; without it, a forwarded file goes to the folder
+    # of the person it was forwarded from, anything else to "Unsorted". A file that reached Drive is deleted from
+    # the chat; the card counts what was saved. /slideshow lists the case folders and empties one or all.
     # Bots can download files up to 20 MB only; a bigger file is skipped and the bot says which one.
     dev = config.my.legkyi-dev.enable or false;
     devRoot = "/var/lib/legkyi-dev";
@@ -491,11 +493,15 @@ _: {
           reply_to=""
         }
 
-        # --- 🖼 Slideshow (owner only): Telegram media -> Google Drive folder Slideshow, streamed, no copy on disk
+        # --- 🖼 Slideshow (owner only): Telegram media -> Google Drive folder Slideshow/<case>, streamed, no copy on disk
         slide_conf=${slideConf} # rclone remote "slideshow", written by sudo slideshow-setup
         slide_dir="slideshow:Slideshow"
         slide_max=$((20 * 1024 * 1024)) # the Bot API's getFile limit
         slide_warned_at=0 # when the "Drive is not connected" answer was last sent
+        slide_case_file=${stateDir}/slide-case # the case set with /case NAME; kept across restarts
+        slide_saved_at=0 slide_saved_n=0 slide_saved_to="" # what the card shows about the latest uploads
+        slide_folders=() # the case folders as /slideshow last listed them; its buttons point into this list
+        slide_clear_target="" # what the pending confirmation empties: a case folder, or nothing for all of Slideshow
         rc() { timeout 150 rclone --config "$slide_conf" --cache-dir /tmp/rclone --low-level-retries 3 "$@"; }
         size_h() { numfmt --to=iec --suffix=B "$1"; }
         slide_ready() {
@@ -503,10 +509,17 @@ _: {
           send "🖼 Google Drive is not connected yet: run sudo slideshow-setup on the server."
           return 1
         }
+        # a folder name from free text: one line, no slashes (nor ; and =, which the buttons use), at most 80 characters
+        folder_name() {
+          local f
+          f="$(tr '/\\;=\000-\037' ' ' <<<"$1" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g')"
+          printf '%s' "''${f:0:80}"
+        }
+        slide_case() { cat "$slide_case_file" 2>/dev/null || true; }
 
-        slide_upload() { # MESSAGE_ID FILE_ID SIZE NAME KIND
-          local msg=$1 fid=$2 size=$3 name=$4 kind=$5 label path ext dest
-          [ "$pending" = slide_clear ] && pending="" # a confirmation to empty the folder no longer covers what is in it
+        slide_upload() { # MESSAGE_ID FILE_ID SIZE NAME KIND ORIGIN (who it was forwarded from, or empty)
+          local msg=$1 fid=$2 size=$3 name=$4 kind=$5 origin=$6 label path ext dest folder
+          [[ "$pending" == slide_clear* ]] && pending="" # a confirmation to empty a folder no longer covers what is in it
           label="''${name:-$kind}"
           [ "$size" -gt 0 ] && label="$label, $(size_h "$size")"
           if [ ! -s "$slide_conf" ]; then
@@ -518,9 +531,12 @@ _: {
             fi
             return 0
           fi
+          folder="$(slide_case)"
+          [ -n "$folder" ] || folder="$(folder_name "$origin")"
+          [ -n "$folder" ] || folder=Unsorted
           if [ "$size" -gt "$slide_max" ]; then
             reply_to=$msg
-            send "⏭ Skipped $label: Telegram lets bots download files up to 20 MB only. Put this one in Drive by hand."
+            send "⏭ Skipped $label: Telegram lets bots download files up to 20 MB only. Put this one in Drive by hand ($folder)."
             return 0
           fi
           path="$(api getFile --data-urlencode "file_id=$fid" | jq -r '.result.file_path // empty')" || path=""
@@ -534,20 +550,32 @@ _: {
           dest="$(date +%Y%m%d-%H%M%S)_''${msg}_''${name:-$kind$ext}" # time + message id: names sort in the order sent
           systemd-notify WATCHDOG=1 || true
           if printf 'url = "https://api.telegram.org/file/bot%s/%s"\n' "$token" "$path" | curl -K - -fsS --max-time 120 \
-            | rc rcat "$slide_dir/$dest"; then
-            echo "slideshow: uploaded $dest"
-            api setMessageReaction --data-urlencode "chat_id=$reply" --data "message_id=$msg" \
+            | rc rcat "$slide_dir/$folder/$dest"; then
+            echo "slideshow: uploaded $folder/$dest"
+            # it is in Drive now: the chat keeps nothing (a message too old to delete gets a 👍 instead)
+            drop "$reply" "$msg" || api setMessageReaction --data-urlencode "chat_id=$reply" --data "message_id=$msg" \
               --data-urlencode 'reaction=[{"type":"emoji","emoji":"👍"}]' -o /dev/null || true
+            if [ "$folder" = "$slide_saved_to" ] && [ $(($(date +%s) - slide_saved_at)) -lt 3600 ]; then
+              slide_saved_n=$((slide_saved_n + 1))
+            else
+              slide_saved_n=1 slide_saved_to=$folder
+            fi
+            slide_saved_at=$(date +%s)
           else
-            rc deletefile "$slide_dir/$dest" </dev/null >/dev/null 2>&1 || true # no half file left behind
+            rc deletefile "$slide_dir/$folder/$dest" </dev/null >/dev/null 2>&1 || true # no half file left behind
             reply_to=$msg
-            send "⚠️ Could not put $label in Drive. Forward it again."
+            send "⚠️ Could not put $label in Drive ($folder). Forward it again."
           fi
           reply_to=""
         }
 
-        slide_count() { # prints "FILES BYTES", or nothing when Drive cannot be read
-          rc size --json "$slide_dir" </dev/null 2>/dev/null | jq -r '"\(.count) \(.bytes)"' || true
+        # slide_list: "FILES BYTES FOLDER" per case folder, most files first; a file outside any folder counts as "(loose)".
+        # Fails when Drive cannot be read.
+        slide_list() {
+          local out
+          out="$(rc lsjson -R --files-only "$slide_dir" </dev/null 2>/dev/null)" || return 1
+          jq -r 'map({f: (if (.Path | contains("/")) then (.Path | split("/")[0]) else "(loose)" end), b: .Size})
+            | group_by(.f) | map("\(length) \(map(.b) | add) \(.[0].f)") | sort_by(split(" ")[0] | tonumber) | reverse | .[]' <<<"$out"
         }
         dev_state() { # running / starting / off, and the info of a running dev
           # a oneshot unit is "activating" while it runs, which is-active --quiet does not count as active
@@ -680,7 +708,7 @@ _: {
             done
         }
 
-        home_text() {
+        home_text() { # CHAT
           local at=0 ok=0 now n name since detail until new live
           now="$(date +%s)"
           read -r at ok <"$state/summary" 2>/dev/null || true
@@ -710,6 +738,9 @@ _: {
           fi
           working
           legkyi-payments due 2>/dev/null || true
+          if [ "$1" = "$chat" ] && [ "$slide_saved_at" -gt 0 ] && [ $((now - slide_saved_at)) -lt 3600 ]; then
+            echo "🖼 Saved to Drive: $slide_saved_n file(s) in $slide_saved_to, last $(ago $((now - slide_saved_at))) ago"
+          fi
           if [ -s "$feed" ]; then
             echo
             echo "Recent"
@@ -732,7 +763,7 @@ _: {
           screen_until[$1]=$(($(date +%s) + $5))
           render "$1" "$3" "$4"
         }
-        home() { screen[$1]=home; render "$1" "$(home_text)" "$(home_buttons "$1")"; }
+        home() { screen[$1]=home; render "$1" "$(home_text "$1")" "$(home_buttons "$1")"; }
 
         # ask CHAT ACTION BUTTON TEXT: a confirmation, valid for 3 minutes and only for what it says
         ask() {
@@ -741,7 +772,7 @@ _: {
         }
 
         show() { # CHAT SCREEN
-          local c=$1 new live prev n bytes
+          local c=$1 new live prev n bytes name
           case "$2" in
             details)
               open "$c" details "⏳ Collecting…" "$(buttons "⬅️ Back=home")" 600
@@ -783,13 +814,33 @@ _: {
               ;;
             slideshow)
               slide_ready || return 0
-              read -r n bytes <<<"$(slide_count)" || true
-              if [ -z "''${n:-}" ]; then
+              local list rows=() i=0 case_now
+              if ! list="$(slide_list)"; then
                 open "$c" slideshow "⚠️ Could not read the Drive folder Slideshow." "$(buttons "⬅️ Back=home")" 180
-              else
-                open "$c" slideshow "🖼 Drive folder Slideshow: $n files, $(size_h "$bytes")."$'\n'"Forward photos, videos, round videos or files to add more (up to 20 MB each)." \
-                  "$(if [ "$n" = 0 ]; then buttons "⬅️ Back=home"; else buttons "🗑 Empty it=ask:slide_clear;⬅️ Back=home"; fi)" 600
+                return 0
               fi
+              case_now="$(slide_case)"
+              # the buttons point into slide_folders by number: a folder name can be longer than a button's 64 bytes
+              slide_folders=()
+              while read -r n bytes name; do
+                [ -n "''${name:-}" ] || continue
+                if [ "$i" -lt 6 ] && [ "$name" != "(loose)" ]; then rows+=("🗑 $name=ask:slide_clear:$i"); fi
+                slide_folders+=("$name")
+                i=$((i + 1))
+              done <<<"$list"
+              open "$c" slideshow "$(
+                echo "🖼 Drive folder Slideshow"
+                if [ -n "$case_now" ]; then echo "Case now: $case_now (every file goes there; /case alone ends it)"
+                else echo "No case set: a forwarded file goes to the folder of its sender, the rest to Unsorted. /case NAME sets one."; fi
+                echo
+                if [ -z "$list" ]; then echo "Empty."; fi
+                while read -r n bytes name; do
+                  [ -n "''${name:-}" ] || continue
+                  echo "📁 $name: $n files, $(size_h "$bytes")"
+                done <<<"$list"
+                echo
+                echo "Forward photos, videos, round videos or files to add more (up to 20 MB each)."
+              )" "$(if [ -n "$list" ]; then buttons "''${rows[@]}" "🗑 Empty all=ask:slide_clear;⬅️ Back=home"; else buttons "⬅️ Back=home"; fi)" 600
               ;;
             *) home "$c" ;;
           esac
@@ -809,6 +860,13 @@ _: {
             dev_down) systemctl start --no-block legkyi-dev-down.service && echo "Stopping dev." ;;
             slide_clear)
               if rc delete "$slide_dir" </dev/null >/dev/null 2>&1; then echo "Emptied. The files are in Drive's trash for 30 days."; else echo "Emptying Slideshow failed."; fi
+              ;;
+            slide_clear:*) # one case folder: it and its files go to Drive's trash
+              if [ -n "$slide_clear_target" ] && rc purge "$slide_dir/$slide_clear_target" </dev/null >/dev/null 2>&1; then
+                echo "$slide_clear_target emptied. The files are in Drive's trash for 30 days."
+              else
+                echo "Emptying the folder failed."
+              fi
               ;;
           esac
         }
@@ -870,7 +928,14 @@ _: {
             ask:rollback) answer ""; ask "$c" rollback "✅ Roll back" "↩️ Roll back to $(previous_build "$(readlink ${app.dataDir}/app/current)")?" ;;
             ask:dev_up) answer ""; ask "$c" dev_up "✅ Start dev" "🧪 Build and start the newest dev on test data? It takes a few minutes and touches nothing in production." ;;
             ask:dev_down) answer ""; ask "$c" dev_down "✅ Stop dev" "🛑 Stop dev? Its test data stays." ;;
-            ask:slide_clear) answer ""; ask "$c" slide_clear "✅ Empty Slideshow" "🗑 Empty the Drive folder Slideshow? The files go to Drive's trash (deleted for good after 30 days)." ;;
+            ask:slide_clear) answer ""; ask "$c" slide_clear "✅ Empty Slideshow" "🗑 Empty the Drive folder Slideshow, every case in it? The files go to Drive's trash (deleted for good after 30 days)." ;;
+            ask:slide_clear:*)
+              answer ""
+              name="''${data#ask:slide_clear:}"
+              if [[ ! "$name" =~ ^[0-9]+$ ]] || [ -z "''${slide_folders[$name]:-}" ]; then show "$c" slideshow; return 0; fi
+              slide_clear_target="''${slide_folders[$name]}"
+              ask "$c" "slide_clear:$name" "✅ Empty $slide_clear_target" "🗑 Empty the case folder $slide_clear_target? It and its files go to Drive's trash (deleted for good after 30 days)."
+              ;;
             refresh)
               answer "Checking…"
               timeout 60 systemctl start legkyi-monitor.service 2>/dev/null || true
@@ -931,7 +996,17 @@ _: {
             new_card "$c" "…" '{"inline_keyboard":[]}' || true
             shown[$c]=""
           fi
-          if [[ "$3" == /slideshow* ]] && [ "$c" = "$chat" ]; then show "$c" slideshow; else home "$c"; fi
+          if [[ "$3" == /case* ]] && [ "$c" = "$chat" ]; then
+            # /case NAME: every file from now on goes to Slideshow/NAME; /case alone: back to sorting by sender
+            local name
+            name="''${3#/case}"
+            name="''${name#@*[[:space:]]}" # /case@botname NAME
+            [[ "$name" == @* ]] && name=""
+            name="$(folder_name "$(tr '\036' ' ' <<<"$name")")"
+            if [ -n "$name" ]; then printf '%s\n' "$name" >"$slide_case_file"; else rm -f "$slide_case_file"; fi
+            [[ "$pending" == slide_clear* ]] && pending=""
+            show "$c" slideshow
+          elif [[ "$3" == /slideshow* ]] && [ "$c" = "$chat" ]; then show "$c" slideshow; else home "$c"; fi
         }
 
         # The bot's face, set on every start (so BotFather's /setcommands, /setdescription and /setabouttext are
@@ -945,7 +1020,7 @@ _: {
         api setMyCommands --data-urlencode 'commands=[{"command":"start","description":"Bring the card down"}]' -o /dev/null || true
         if scope="$(jq -nc --arg c "$chat" '{type: "chat", chat_id: ($c | tonumber)}' 2>/dev/null)"; then
           api setMyCommands --data-urlencode "scope=$scope" \
-            --data-urlencode 'commands=[{"command":"start","description":"Bring the card down"},{"command":"slideshow","description":"Files waiting in the Drive folder Slideshow"}]' -o /dev/null || true
+            --data-urlencode 'commands=[{"command":"start","description":"Bring the card down"},{"command":"slideshow","description":"Case folders in the Drive folder Slideshow"},{"command":"case","description":"/case NAME: next files go to that folder; /case alone: sort by sender"}]' -o /dev/null || true
         fi
         # the big buttons of the old bot stay on the phone until a message takes them away: once per chat
         for c in $allowed; do
@@ -978,8 +1053,9 @@ _: {
           fi
           # fields split on \x1f (not tab: empty fields must survive read): update, chat, message, text, then the
           # file of a photo / video / round video / file / GIF / audio / voice: id, size, name, kind; then a pressed
-          # button: its id and data (the text is the message it sits under, line breaks as \x1e)
-          while IFS=$'\x1f' read -r id from msg text fid fsize fname kind cb data; do
+          # button: its id and data (the text is the message it sits under, line breaks as \x1e); last, who a forwarded
+          # message came from (the slideshow's folder when no case is set)
+          while IFS=$'\x1f' read -r id from msg text fid fsize fname kind cb data origin; do
             offset=$((id + 1))
             if [ -z "$from" ] || [[ "$allowed" != *" $from "* ]]; then
               echo "ignored a message from chat $from" >&2
@@ -998,7 +1074,7 @@ _: {
             if [ -n "$fid" ]; then
               echo "media from $from: $kind ''${fname:-} ($fsize bytes)"
               if [ "$reply" = "$chat" ]; then
-                slide_upload "$msg" "$fid" "$fsize" "$fname" "$kind"
+                slide_upload "$msg" "$fid" "$fsize" "$fname" "$kind" "$origin"
               else
                 send "Only the owner can add files to the slideshow."
               fi
@@ -1014,7 +1090,13 @@ _: {
                 (if $m.video_note then "round_video" elif $m.animation then "animation" elif $m.video then "video"
                  elif $m.photo then "photo" elif $m.audio then "audio" elif $m.voice then "voice"
                  elif $m.document then "file" elif $m.pinned_message then "pinned" else "" end),
-                ($q.id // ""), ($q.data // "") ]
+                ($q.id // ""), ($q.data // ""),
+                (($m.forward_origin // {}) as $o
+                 | (if $o.type == "user" then ([$o.sender_user.first_name, $o.sender_user.last_name] | map(select(. != null)) | join(" "))
+                    elif $o.type == "hidden_user" then $o.sender_user_name
+                    elif $o.type == "chat" then $o.sender_chat.title
+                    elif $o.type == "channel" then $o.chat.title
+                    else "" end) // "" | gsub("[\t\n\u001e\u001f]"; " ")) ]
             | map(tostring) | join("\u001f")' <<<"$resp")
         done
       '';
@@ -1033,7 +1115,7 @@ _: {
           exit 1
         fi
         cat <<'EOF'
-        Connects the Telegram bot to Google Drive: forwarded media go to the folder "Slideshow".
+        Connects the Telegram bot to Google Drive: forwarded media go to the folder "Slideshow", one subfolder per case.
 
         1. On a computer with a browser run:
              nix run nixpkgs#rclone -- authorize drive eyJzY29wZSI6ImRyaXZlLmZpbGUifQ
@@ -1054,7 +1136,7 @@ _: {
         printf '[slideshow]\ntype = drive\nscope = drive.file\ntoken = %s\n' "$tok" >"$conf.new"
         if rclone --config "$conf.new" mkdir slideshow:Slideshow && rclone --config "$conf.new" lsf slideshow:Slideshow >/dev/null; then
           mv -f "$conf.new" "$conf"
-          echo "Done: the Drive folder Slideshow is ready. Forward media to the bot; /slideshow shows and empties the folder."
+          echo "Done: the Drive folder Slideshow is ready. Forward media to the bot: one folder per case (/case NAME), /slideshow lists them."
         else
           rm -f "$conf.new"
           echo "Google Drive did not accept the token; nothing changed. Run slideshow-setup again." >&2
