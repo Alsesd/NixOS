@@ -3,7 +3,6 @@
 # (HTTPS on the tailnet name, never funnel). tailscaled adds Tailscale-User-Login to every proxied request;
 # only logins listed in /var/lib/legkyi-panel/allowed-logins get in, anything else (no header) gets 403.
 #   sudo legkyi-panel-allow <login>     let a tailnet user in (the file is read on every request)
-#   POST /api/host-report               facts of another machine (the desktop), shown in the card under "hosts"
 #   GET  /api/card                      the home card as JSON (?slideshow=1 adds the Drive folder count)
 #   GET  /api/details, /api/problems    the text of the bot's Details / Problems screens
 #   POST /api/action                    {"name", "arg"?, "confirm"?}: refresh, dev_up, dev_down, mute, deploy,
@@ -246,7 +245,7 @@ _: {
 
 
       def reported_hosts():
-          """facts other machines (the desktop) post to /api/host-report, newest first"""
+          """facts of other machines (the desktop) that legkyi-panel-hosts pulls over SSH every 5 minutes"""
           out = []
           try:
               names = sorted(os.listdir(HOSTS))
@@ -260,22 +259,6 @@ _: {
               except ValueError:
                   continue
           return out
-
-
-      def save_host_report(j):
-          name = j.get("name")
-          if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name):
-              return 400, {"ok": False, "message": "bad host name"}
-          rec = {k: j[k] for k in HOST_KEYS if k in j}
-          if isinstance(rec.get("generations"), list):
-              rec["generations"] = rec["generations"][:8]
-          rec["received_at"] = now()
-          os.makedirs(HOSTS, exist_ok=True)
-          path = os.path.join(HOSTS, name + ".json")
-          with open(path + ".tmp", "w") as fh:
-              json.dump(rec, fh)
-          os.replace(path + ".tmp", path)
-          return 200, {"ok": True}
 
 
       def card(with_slideshow=False):
@@ -501,21 +484,18 @@ _: {
               u = urlparse(self.path)
               if not self.authorized():
                   return
-              if u.path not in ("/api/action", "/api/host-report"):
+              if u.path != "/api/action":
                   return self.send(404, {"ok": False, "message": "not found"})
               # a browser page on another site cannot send application/json without a preflight we never answer
               if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
                   return self.send(415, {"ok": False, "message": "Content-Type must be application/json"})
               try:
                   n = int(self.headers.get("Content-Length") or 0)
-                  j = json.loads(self.rfile.read(min(n, 16384)) or b"{}")
+                  j = json.loads(self.rfile.read(min(n, 8192)) or b"{}")
                   if not isinstance(j, dict):
                       raise ValueError
               except ValueError:
                   return self.send(400, {"ok": False, "message": "bad JSON"})
-              if u.path == "/api/host-report":
-                  code, obj = save_host_report(j)
-                  return self.send(code, obj)
               arg = j.get("arg")
               self.act(j.get("name"), arg if isinstance(arg, str) else None, j.get("confirm") is True)
 
@@ -586,7 +566,76 @@ _: {
         exit 0
       '';
     };
+    # Pulls facts and NixOS generations of other machines over SSH (read-only commands), for the card's "hosts".
+    # Everything runs here on the VPS; the other machine only needs an SSH login (the desktop: the nix build account).
+    pull = pkgs.writers.writePython3Bin "legkyi-panel-hosts" {flakeIgnore = ["E501"];} ''
+      import json
+      import os
+      import subprocess
+      import sys
+      import time
+
+      OUT = "${panelState}/hosts"
+      HOSTS = json.loads(sys.argv[1])
+      REMOTE = r"""
+      hostname; uname -r; echo "$(cat /run/current-system/nixos-version)"; cut -d' ' -f1 /proc/uptime; cut -d' ' -f1-3 /proc/loadavg; nproc
+      grep -E '^(MemTotal|MemAvailable):' /proc/meminfo | tr -s ' ' | cut -d' ' -f2 | tr '\n' ' '; echo
+      df -B1 --output=used,size / | tail -1
+      readlink -f /run/current-system; readlink -f /run/booted-system
+      for l in /nix/var/nix/profiles/system-*-link; do t=$(readlink -f "$l"); echo "GEN ${"$"}{l##*/system-} $(stat -c %Y "$l") $t $(cat "$t/nixos-version" 2>/dev/null)"; done
+      readlink -f /run/current-system/kernel; readlink -f /run/booted-system/kernel
+      """
+
+
+      def parse(text, name):
+          lines = text.splitlines()
+          rest = [x for x in lines if not x.startswith("GEN ")]
+          gl = [x for x in lines if x.startswith("GEN ")]
+          host, kernel, osv, up, load, cpus, mem, disk, cur, booted, kcur, kboot = (rest + [""] * 12)[:12]
+          h = {"name": name, "kernel": kernel, "os": osv or None, "uptime": int(float(up or 0)), "load": [float(x) for x in load.split()][:3], "cpus": int(cpus or 1)}
+          m = [int(x) * 1024 for x in mem.split()]
+          if len(m) == 2:
+              h["mem"] = {"used": m[0] - m[1], "total": m[0]}
+          d = disk.split()
+          if len(d) == 2:
+              h["disk"] = {"used": int(d[0]), "total": int(d[1])}
+          gens = []
+          for x in gl:
+              p = x.split()
+              if len(p) >= 4 and p[1].endswith("-link"):
+                  n = int(p[1][:-5])
+                  gens.append({"n": n, "at": int(p[2]), "version": p[4] if len(p) > 4 else None, "current": p[3] == cur, "booted": p[3] == booted})
+          gens.sort(key=lambda g: g["n"], reverse=True)
+          h["generations"], h["generation_count"] = gens[:8], len(gens)
+          h["reboot_needed"] = cur != booted and kcur != kboot
+          return h
+
+
+      for spec in HOSTS:
+          cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + (["-i", spec["key"]] if spec.get("key") else []) + [spec["target"], "bash", "-s"]
+          try:
+              r = subprocess.run(cmd, input=REMOTE, capture_output=True, text=True, timeout=40)
+          except subprocess.TimeoutExpired:
+              print(spec["name"], "timed out")
+              continue
+          if r.returncode != 0:
+              print(spec["name"], "unreachable:", r.stderr.strip()[-200:])
+              continue
+          rec = parse(r.stdout, spec["name"])
+          rec["received_at"] = int(time.time())
+          path = os.path.join(OUT, spec["name"] + ".json")
+          with open(path + ".tmp", "w") as fh:
+              json.dump(rec, fh)
+          os.replace(path + ".tmp", path)
+          print(spec["name"], "ok: generation", next((g["n"] for g in rec["generations"] if g["current"]), "?"))
+    '';
   in {
+    options.my.legkyi-panel.pollHosts = lib.mkOption {
+      type = lib.types.listOf (lib.types.attrsOf lib.types.str);
+      default = [];
+      example = [{name = "nixos"; target = "nixremote@nixos-builder"; key = "/root/.ssh/nixremote";}];
+      description = "Other machines whose facts and NixOS generations the panel pulls over SSH (name, target, key).";
+    };
     options.my.legkyi-panel.enable = lib.mkEnableOption "Legkyi panel: JSON API of the bot's card and controls, on the tailnet through tailscale serve";
     config = lib.mkIf config.my.legkyi-panel.enable {
       assertions = [
@@ -597,6 +646,13 @@ _: {
       ];
       environment.systemPackages = [allow];
       systemd = {
+        timers.legkyi-panel-hosts = lib.mkIf (config.my.legkyi-panel.pollHosts != []) {
+          wantedBy = ["timers.target"];
+          timerConfig = {
+            OnBootSec = "1min";
+            OnUnitActiveSec = "5min";
+          };
+        };
         tmpfiles.rules = [
           "d ${panelState} 0700 root root -"
           "d ${panelState}/hosts 0700 root root -"
@@ -634,9 +690,20 @@ _: {
               RuntimeDirectoryMode = "0700";
               ReadOnlyPaths = [app.dataDir panelState];
               # mute writes mute-<check> and asks telegram-notify to drop the alert; rclone refreshes its token in its conf
-              ReadWritePaths = [monitorState "-/var/lib/telegram-notify" "${panelState}/hosts"];
+              ReadWritePaths = [monitorState "-/var/lib/telegram-notify"];
               # it listens on a root-only unix socket (no TCP port); outgoing: Google Drive for the slideshow folder
               RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+            };
+          };
+          legkyi-panel-hosts = lib.mkIf (config.my.legkyi-panel.pollHosts != []) {
+            description = "Pull facts and NixOS generations of other machines for the panel (SSH, read-only)";
+            after = ["network-online.target" "tailscaled.service"];
+            wants = ["network-online.target"];
+            path = [pkgs.openssh];
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = "${pull}/bin/legkyi-panel-hosts ${lib.escapeShellArg (builtins.toJSON config.my.legkyi-panel.pollHosts)}";
+              TimeoutStartSec = "2min";
             };
           };
           legkyi-panel-serve = {
