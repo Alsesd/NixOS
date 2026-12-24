@@ -1,5 +1,5 @@
 # JSON API for a phone/desktop widget: the same live card and controls as the Telegram bot (legkyi-monitor).
-# Listens on 127.0.0.1:8300 only; legkyi-panel-serve publishes it on the tailnet with `tailscale serve`
+# Listens on a root-only unix socket (/run/legkyi-panel/panel.sock); legkyi-panel-serve publishes it on the tailnet with `tailscale serve`
 # (HTTPS on the tailnet name, never funnel). tailscaled adds Tailscale-User-Login to every proxied request;
 # only logins listed in /var/lib/legkyi-panel/allowed-logins get in, anything else (no header) gets 403.
 #   sudo legkyi-panel-allow <login>     let a tailnet user in (the file is read on every request)
@@ -21,6 +21,7 @@ _: {
     panelState = "/var/lib/legkyi-panel";
     allowedFile = "${panelState}/allowed-logins";
     port = 8300;
+    socketPath = "/run/legkyi-panel/panel.sock";
     dev = config.my.legkyi-dev.enable or false;
     devRoot = "/var/lib/legkyi-dev";
     devUrl = config.my.legkyi-dev.url or "";
@@ -33,6 +34,7 @@ _: {
       import os
       import re
       import socket
+      import socketserver
       import subprocess
       import threading
       import time
@@ -434,10 +436,27 @@ _: {
               self.send(code, obj)
 
 
+      class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+          daemon_threads = True
+
+          def get_request(self):
+              conn, _ = super().get_request()
+              return conn, ("unix", 0)
+
+
       if __name__ == "__main__":
-          srv = ThreadingHTTPServer((E("PANEL_BIND", "127.0.0.1"), PORT), H)
-          srv.daemon_threads = True
-          print("legkyi-panel listening on %s:%d" % (E("PANEL_BIND", "127.0.0.1"), PORT), flush=True)
+          sock = E("PANEL_SOCKET", "")
+          if sock:
+              # only root (tailscaled) can reach the socket, so the Tailscale-User-Login header can be trusted
+              if os.path.exists(sock):
+                  os.unlink(sock)
+              os.umask(0o077)
+              srv = UnixHTTPServer(sock, H)
+              print("legkyi-panel listening on %s" % sock, flush=True)
+          else:
+              srv = ThreadingHTTPServer((E("PANEL_BIND", "127.0.0.1"), PORT), H)
+              srv.daemon_threads = True
+              print("legkyi-panel listening on %s:%d" % (E("PANEL_BIND", "127.0.0.1"), PORT), flush=True)
           srv.serve_forever()
     '';
 
@@ -468,7 +487,7 @@ _: {
         done
         # --bg keeps the setting across restarts, so this is idempotent. Without tailnet HTTPS certs it asks to enable
         # them and waits for an answer: cut it off and say what to do, the boot must not fail on this.
-        if timeout 30 tailscale serve --bg --https=443 http://127.0.0.1:${toString port}; then
+        if timeout 30 tailscale serve --bg --https=443 unix:${socketPath}; then
           tailscale serve status || true
         else
           echo "legkyi-panel-serve: 'tailscale serve' did not take effect. Enable MagicDNS and HTTPS Certificates for the tailnet in the Tailscale admin console (DNS page), approve Serve if it prints a link, then: sudo systemctl restart legkyi-panel-serve" >&2
@@ -498,6 +517,7 @@ _: {
             after = ["network.target"];
             path = tools ++ ["/run/current-system/sw"];
             environment.LANG = "C.UTF-8";
+            environment.PANEL_SOCKET = socketPath;
             serviceConfig = {
               Type = "simple";
               ExecStart = "${panel}/bin/legkyi-panel";
@@ -518,10 +538,12 @@ _: {
               RestrictNamespaces = true;
               SystemCallArchitectures = "native";
               UMask = "0077";
+              RuntimeDirectory = "legkyi-panel";
+              RuntimeDirectoryMode = "0700";
               ReadOnlyPaths = [app.dataDir panelState];
               # mute writes mute-<check> and asks telegram-notify to drop the alert; rclone refreshes its token in its conf
               ReadWritePaths = [monitorState "-/var/lib/telegram-notify"];
-              # it listens on localhost only (the code binds 127.0.0.1); outgoing: Google Drive for the slideshow folder
+              # it listens on a root-only unix socket (no TCP port); outgoing: Google Drive for the slideshow folder
               RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
             };
           };
