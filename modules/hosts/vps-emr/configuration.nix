@@ -31,6 +31,7 @@ in {
         enable = true; # legkyi-dev-up / -down / -reset (or the bot); a new commit on dev starts it too; on test data only
         url = "https://dev.mourningreport.pp.ua";
       };
+      agent-sessions.enable = true; # Claude Remote Control + Codex in tmux, from boot
       remote-builders.auto = true; # offload to desktop/laptop, build here only if both are offline
     };
 
