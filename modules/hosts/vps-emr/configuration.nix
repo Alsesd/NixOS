@@ -19,6 +19,15 @@ in {
       legkyi-monitor.enable = true;
       legkyi-backup.enable = true;
       legkyi-public-status.enable = true; # one read-only JSON file for the Android widget
+      legkyi-panel.enable = true; # JSON API of the bot card for a widget; tailnet only (tailscale serve)
+      # the desktop's generations for the widget, pulled from here over SSH with the nix build account
+      legkyi-panel.pollHosts = [
+        {
+          name = "nixos";
+          target = "nixremote@nixos-builder";
+          key = "/root/.ssh/nixremote";
+        }
+      ];
       legkyi-dev = {
         enable = true; # legkyi-dev-up / -down / -reset (or the bot); a new commit on dev starts it too; on test data only
         url = "https://dev.mourningreport.pp.ua";

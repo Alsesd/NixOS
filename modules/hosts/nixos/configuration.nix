@@ -11,6 +11,10 @@
       docker.enable = true;
       steam.enable = true;
       creamlinux.enable = true;
+      qbittorrent = {
+        enable = true; # ~/Videos, web UI on Tailscale only (port 8090)
+        trusted = ["100.118.211.29/32"]; # poco-f5: no login from the phone
+      };
     };
     security.polkit.enable = true;
 

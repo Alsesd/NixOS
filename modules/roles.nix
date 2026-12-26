@@ -10,7 +10,7 @@
     ...
   }: let
     roles = {
-      base = ["flake-checkout" "remote-builders" "fish" "claude-code"];
+      base = ["flake-checkout" "remote-builders" "fish" "claude-code" "codex"];
       workstation = ["nh" "nix-builder" "stylix" "fleet" "git" "zed"];
       desktop = [
         "boot"
