@@ -18,6 +18,7 @@ in {
       legkyi.enable = true;
       legkyi-monitor.enable = true;
       legkyi-backup.enable = true;
+      legkyi-public-status.enable = true; # one read-only JSON file for the Android widget
       legkyi-panel.enable = true; # JSON API of the bot card for a widget; tailnet only (tailscale serve)
       # the desktop's generations for the widget, pulled from here over SSH with the nix build account
       legkyi-panel.pollHosts = [
