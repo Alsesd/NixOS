@@ -20,7 +20,6 @@ _: {
     monitorState = "/var/lib/legkyi-monitor";
     panelState = "/var/lib/legkyi-panel";
     allowedFile = "${panelState}/allowed-logins";
-    port = 8300;
     socketPath = "/run/legkyi-panel/panel.sock";
     dev = config.my.legkyi-dev.enable or false;
     devRoot = "/var/lib/legkyi-dev";
@@ -53,7 +52,11 @@ _: {
       RELEASE_CHANGES = E("PANEL_RELEASE_CHANGES", "/var/lib/legkyi-release/changes")
       FEED = E("PANEL_FEED", "/var/lib/telegram-notify/feed")
       NOTIFY = E("PANEL_NOTIFY", "/run/current-system/sw/bin/telegram-notify")
-      DEV_ENABLED = E("PANEL_DEV_ENABLED", "${if dev then "1" else "0"}") == "1"
+      DEV_ENABLED = E("PANEL_DEV_ENABLED", "${
+        if dev
+        then "1"
+        else "0"
+      }") == "1"
       DEV_ROOT = E("PANEL_DEV_ROOT", "${devRoot}")
       DEV_URL = E("PANEL_DEV_URL", "${devUrl}")
       SLIDE_CONF = E("PANEL_SLIDE_CONF", "${monitorState}/slideshow-rclone.conf")
@@ -633,7 +636,13 @@ _: {
     options.my.legkyi-panel.pollHosts = lib.mkOption {
       type = lib.types.listOf (lib.types.attrsOf lib.types.str);
       default = [];
-      example = [{name = "nixos"; target = "nixremote@nixos-builder"; key = "/root/.ssh/nixremote";}];
+      example = [
+        {
+          name = "nixos";
+          target = "nixremote@nixos-builder";
+          key = "/root/.ssh/nixremote";
+        }
+      ];
       description = "Other machines whose facts and NixOS generations the panel pulls over SSH (name, target, key).";
     };
     options.my.legkyi-panel.enable = lib.mkEnableOption "Legkyi panel: JSON API of the bot's card and controls, on the tailnet through tailscale serve";
