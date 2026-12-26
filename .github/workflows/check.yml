@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Alsesd/EasyMourningReport
-          ref: 181ce2db4c13cead209d9f4de52797b505c437a6
+          ref: 9e9d02ec8cb205b8325c7b9bf566177b55232c81
           path: emr-source
           fetch-depth: 0
           persist-credentials: false
@@ -62,6 +62,10 @@ jobs:
       - name: Boot disposable guest and exercise real installer, rollback and recovery
         run: bash tests/verify-vm.sh "$RUNNER_TEMP/rc-artifacts"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      - name: Production-marker worker upgrade and offline recovery
+        env:
+          CHROMIUM_PATH: /usr/bin/google-chrome
+        run: uv run tests/offline-browser.py "$RUNNER_TEMP/rc-artifacts"
       - name: Dev browser signer workflow with disposable accounts
         env:
           CHROMIUM_PATH: /usr/bin/google-chrome

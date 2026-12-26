@@ -102,3 +102,17 @@ with subtest("privilege boundaries, binary transfer and delivery failure"):
     run(health)
     run("flock /run/legkyi-deploy.lock -c 'if legkyi-rollback 2-candidate; then exit 1; fi'")
     run(f"cmp /etc/release/fallback {app}/current/legkyi")
+
+with subtest("failed restart restores the compatible writer without reversing data"):
+    previous = run(f"readlink {app}/current").strip()
+    run(f"sqlite3 {db} 'INSERT INTO rc_probe VALUES(101)'")
+    run(
+        f"touch {app}/2-candidate/reject-start && mkdir -p /run/systemd/system/legkyi.service.d && "
+        f"printf '%s\\n' '[Service]' 'ExecStartPre=/run/current-system/sw/bin/test ! -e {app}/current/reject-start' "
+        ">/run/systemd/system/legkyi.service.d/fixture.conf && systemctl daemon-reload"
+    )
+    status, output = machine.execute("legkyi-rollback 2-candidate 2>&1", timeout=160)
+    assert status != 0 and f"Rolled back to {previous}" in output, output
+    run(f"test $(readlink {app}/current) = {previous}")
+    run(health)
+    run(f"sqlite3 -readonly {db} 'SELECT sum(n) FROM rc_probe' | grep -Fx 143")

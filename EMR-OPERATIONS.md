@@ -30,7 +30,7 @@ Use a disposable x86_64 Linux runner with KVM, Nix flakes, Git, Node 22, Go 1.26
 ```bash
 set -euo pipefail
 emr="$(realpath ../EasyMourningReport)"
-test "$(git -C "$emr" rev-parse HEAD)" = 181ce2db4c13cead209d9f4de52797b505c437a6
+test "$(git -C "$emr" rev-parse HEAD)" = 9e9d02ec8cb205b8325c7b9bf566177b55232c81
 work="$(mktemp -d)"
 python3 tests/hardening.py
 nix shell --inputs-from . nixpkgs#restic -c python3 tests/backup-local.py
@@ -38,6 +38,7 @@ nix flake check --print-build-logs --keep-going
 bash tests/build-fixtures.sh "$emr" "$work/rc"
 python3 tests/upgrade.py "$work/rc"
 bash tests/verify-vm.sh "$work/rc"
+CHROMIUM_PATH=/usr/bin/google-chrome uv run tests/offline-browser.py "$work/rc"
 (cd "$emr/frontend" && npm ci --no-audit && npm run build)
 (cd "$emr" && go build -o "$work/dev" ./cmd/server)
 CHROMIUM_PATH=/usr/bin/google-chrome LEGKYI_E2E_BINARY="$work/dev" uv run tests/signer-browser.py
