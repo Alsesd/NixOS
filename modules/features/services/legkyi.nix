@@ -496,6 +496,7 @@ _: {
 
       environment.systemPackages = [
         builder
+        install
         deploy
         rollback
         builds
