@@ -43,9 +43,9 @@ _: {
       2. `sudo legkyi-backup-setup`: the SAME R2 values (account, bucket, keys) and the SAME restic
          password. It finds the existing repository instead of creating a new one.
       3. `sudo legkyi-backup-snapshots` lists the snapshots; `sudo legkyi-restore r2` takes the latest,
-         `sudo legkyi-restore r2 <snapshot-id>` a given one. It stops the app, keeps the current data in
-         /var/lib/legkyi/pre-restore-<time>/, puts the kit in place (with its program if the server has
-         none; RESTORE_PROGRAM=1 to replace the program too), starts the app and checks /healthz.
+         `sudo legkyi-restore r2 <snapshot-id>` a given one. First provision the exact verified contract-v1 executable.
+         Before starting, obtain explicit approval for the recovery point and reconcile later writes.
+         Pre-start failures compensate. After startup retain both sets under /var/lib/legkyi-backup/restore.* and reconcile.
 
       A kit downloaded with `sudo legkyi-backup-fetch` restores the same way: `sudo legkyi-restore /path/to/kit`.
 
@@ -58,8 +58,11 @@ _: {
 
     stage = pkgs.writeShellApplication {
       name = "legkyi-backup-stage";
-      runtimeInputs = with pkgs; [sqlite coreutils findutils gnugrep];
+      runtimeInputs = with pkgs; [sqlite coreutils findutils gnugrep util-linux];
       text = ''
+        exec 7>/run/legkyi-snapshot.lock
+        flock -w 120 7
+        [ ! -e ${state}/restore-pending ] || exit 1
         # build a fresh kit in ${kit} (atomic: a new folder, then a rename)
         umask 077
         mkdir -p ${state}
@@ -97,6 +100,17 @@ _: {
           echo "db_bytes: $(stat -c %s "$new/data/reports.db")"
         } > "$new/MANIFEST"
 
+        # Fingerprint the captured bytes, never the earlier due probe.
+        {
+          sha256sum <"$new/data/reports.db"
+          echo "$build"
+          for f in .env secret.key vapid.key .tunnel-enabled .tunnel-default-applied tunnel/token; do
+            if [ -e "$new/data/$f" ]; then echo "$f"; sha256sum <"$new/data/$f"; fi
+          done
+          for f in repository r2.env; do
+            if [ -e "$new/backup-config/$f" ]; then echo "$f"; sha256sum <"$new/backup-config/$f"; fi
+          done
+        } >"${state}/uploading"
         rm -rf "${kit}.old"
         [ -d ${kit} ] && mv ${kit} "${kit}.old"
         mv "$new" ${kit}
@@ -171,7 +185,7 @@ _: {
 
     restore = pkgs.writeShellApplication {
       name = "legkyi-restore";
-      runtimeInputs = with pkgs; [coreutils restic gnutar gzip curl gnugrep systemd findutils sqlite util-linux];
+      runtimeInputs = with pkgs; [coreutils diffutils restic gnutar gzip curl gnugrep systemd findutils sqlite util-linux];
       text = ''
         if [ "$(id -u)" -ne 0 ]; then exec sudo "$0" "$@"; fi
         src="''${1:-}"
@@ -203,35 +217,74 @@ _: {
         exec 9>/run/legkyi-deploy.lock # shared with legkyi-deploy and legkyi-rollback
         flock -n 9 || { echo "a deploy or rollback is running; try again when it has finished" >&2; exit 1; }
 
-        systemctl stop legkyi.service
-        trap 'rm -rf "$work"; echo "RESTORE INTERRUPTED: legkyi.service is stopped; the previous files are in ''${aside:-${data}}" >&2' EXIT
-        ts="$(date +%Y%m%d-%H%M%S)"
-        aside=${data}/pre-restore-$ts
-        mkdir -p "$aside"
-        for f in reports.db reports.db-wal reports.db-shm .env secret.key vapid.key .tunnel-enabled .tunnel-default-applied; do
-          [ -e "${data}/$f" ] && mv "${data}/$f" "$aside/"
+        exec 7>/run/legkyi-snapshot.lock
+        flock -w 120 7
+        umask 077
+        mkdir -p ${state}
+        pending=${state}/restore-pending
+        [ ! -e "$pending" ] || { echo "Resolve the earlier restore first" >&2; exit 1; }
+        invalid="$(find "$from" ! -type d ! -type f -print -quit)"
+        [ -z "$invalid" ] || exit 1
+        [ -s "$from/data/secret.key" ] && [ -s "$from/app/legkyi" ] || exit 1
+        [ "$(sqlite3 -readonly "$from/data/reports.db" 'SELECT min_read,min_write FROM data_compat WHERE id=1')" = '1|1' ] || exit 1
+        violations="$(sqlite3 -readonly "$from/data/reports.db" 'PRAGMA foreign_key_check')"
+        [ -z "$violations" ] || exit 1
+        [ "$(stat -c %d ${state})" = "$(stat -c %d ${data})" ] || exit 1
+        [ ! -L ${data}/tunnel ] || exit 1
+        # Require a separately reviewed executable. Never execute code supplied by the kit as root.
+        cmp "$from/app/legkyi" ${data}/app/current/legkyi || { echo "Provision the matching verified build first" >&2; exit 1; }
+        (cd ${data}/app/current && sha256sum -c contract-v1)
+        aside="$(mktemp -d ${state}/restore.XXXXXXXX)"
+        mkdir -p "$aside"/{new,old}/tunnel
+        files=(reports.db reports.db-wal reports.db-shm .env secret.key vapid.key .tunnel-enabled .tunnel-default-applied tunnel/token)
+        for f in "''${files[@]}"; do
+          case "$f" in reports.db-wal|reports.db-shm) continue ;; esac
+          if [ -f "$from/data/$f" ]; then install -m 0600 -o legkyi -g legkyi "$from/data/$f" "$aside/new/$f"; fi
         done
-        if [ -e ${data}/tunnel/token ]; then mv ${data}/tunnel/token "$aside/tunnel-token"; fi
-        cp -a "$from/data/." ${data}/
-        # cp -a also gave the folder itself the kit's owner (root): the service could not enter it
-        chown legkyi:legkyi ${data}
-        chmod 0700 ${data}
-        echo "Current data kept in $aside"
-
-        if [ -x "$from/app/legkyi" ] && { [ ! -x ${data}/app/current/legkyi ] || [ "''${RESTORE_PROGRAM:-}" = 1 ]; }; then
-          # the time first: builds are ordered by name (rollback, clean-up)
-          id="$ts-restored-$(cat "$from/app/BUILD" 2>/dev/null || echo unknown)"
-          install -d -m 0755 ${data}/app "${data}/app/$id"
-          install -m 0755 "$from/app/legkyi" "${data}/app/$id/legkyi"
-          ln -sfn "$id" ${data}/app/.current.new && mv -T ${data}/app/.current.new ${data}/app/current
-          echo "Program installed as build $id"
-        fi
-
+        [ "$(sqlite3 -readonly "$aside/new/reports.db" 'PRAGMA integrity_check')" = ok ] || exit 1
+        [ "$(df -B1 --output=avail ${data} | tail -1)" -gt "$(stat -c %s "$aside/new/reports.db")" ] || exit 1
+        readlink ${data}/app/current >"$aside/previous-build"
+        active=false
+        if systemctl is-active --quiet legkyi.service; then active=true; fi
+        # shellcheck disable=SC2329 # EXIT trap
+        compensate() {
+          trap - EXIT INT TERM HUP
+          set -e
+          if [ -e "$aside/activating" ]; then
+            for f in "''${files[@]}"; do
+              if [ -e "${data}/$f" ]; then mv -T "${data}/$f" "$aside/new/$f"; fi
+            done
+          fi
+          for f in "''${files[@]}"; do
+            if [ -e "$aside/old/$f" ]; then mv -T "$aside/old/$f" "${data}/$f"; fi
+          done
+          rm -f "$pending"
+          if $active; then systemctl start legkyi.service; fi
+          rm -rf "$work"
+          exit 1
+        }
+        trap compensate EXIT
+        echo "$aside" >"$pending"
+        trap 'exit 1' INT TERM HUP
+        systemctl stop legkyi.service
+        mkdir -p ${data}/tunnel
+        for f in "''${files[@]}"; do
+          if [ -e "${data}/$f" ]; then mv -T "${data}/$f" "$aside/old/$f"; fi
+        done
+        touch "$aside/activating"
+        for f in "''${files[@]}"; do
+          if [ -e "$aside/new/$f" ]; then mv -T "$aside/new/$f" "${data}/$f"; fi
+        done
+        # From here writes may have been accepted. Never replace them automatically.
+        sync -f ${data}
         trap 'rm -rf "$work"' EXIT
-        systemctl start legkyi.service || true # its pre-start gives the files back to the legkyi user
+        trap - INT TERM HUP
+        echo "Original files retained in $aside/old"
+        rm "$pending"
+        systemctl start legkyi.service
         for _ in $(seq 1 30); do
           sleep 2
-          if curl -fsS --max-time 3 http://127.0.0.1:${toString app.port}/healthz 2>/dev/null | grep -q '"ok"'; then
+          if curl -fsS --max-time 3 http://127.0.0.1:${toString app.port}/healthz 2>/dev/null | grep '"ok"' >/dev/null; then
             echo "Restore done: the app is healthy."
             ${notify} "♻️ Restored from $src ($(grep -m1 created "$from/MANIFEST" 2>/dev/null || true))"
             exit 0
@@ -276,15 +329,17 @@ _: {
         {
           sha256sum <"$tmp/reports.db"
           readlink ${data}/app/current || true
-          for f in ${data}/.env ${data}/secret.key ${data}/vapid.key ${data}/.tunnel-enabled ${data}/tunnel/token ${conf}/repository; do
-            if [ -e "$f" ]; then sha256sum "$f"; fi
+          for f in .env secret.key vapid.key .tunnel-enabled .tunnel-default-applied tunnel/token; do
+            if [ -e "${data}/$f" ]; then echo "$f"; sha256sum <"${data}/$f"; fi
+          done
+          for f in repository r2.env; do
+            if [ -e "${conf}/$f" ]; then echo "$f"; sha256sum <"${conf}/$f"; fi
           done
         } >"$tmp/print"
         if cmp -s "$tmp/print" ${state}/uploaded && [ -n "$(find ${state}/offsite-ok -mmin -55 2>/dev/null)" ]; then
           exit 1
         fi
-        # taken before the kit is made: a change in between only means one more backup
-        mv "$tmp/print" ${state}/uploading
+        exit 0
       '';
     };
     uploaded = pkgs.writeShellScript "legkyi-backup-uploaded" ''
@@ -377,7 +432,7 @@ _: {
         ok=false
         for _ in $(seq 1 45); do
           sleep 2
-          if curl -fsS --max-time 3 http://127.0.0.1:${drillPort}/healthz 2>/dev/null | grep -q '"ok"'; then ok=true; break; fi
+          if curl -fsS --max-time 3 http://127.0.0.1:${drillPort}/healthz 2>/dev/null | grep '"ok"' >/dev/null; then ok=true; break; fi
           systemctl is-active --quiet legkyi-drill.service || break
         done
         if ! $ok; then
@@ -404,38 +459,62 @@ _: {
           "d ${state} 0700 root root - -"
           "R! /var/lib/legkyi-drill.* - - - - -" # at boot: a copy of the data left by a drill that was cut off
         ];
-        services.legkyi-restore-drill = {
-          description = "Легкий звіт: prove that the newest off-site backup can be restored";
-          after = ["network-online.target"];
-          wants = ["network-online.target"];
-          unitConfig = {
-            ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
-            CollectMode = "inactive-or-failed"; # it reports its own failures; the monitor watches drill-ok
+        services = {
+          legkyi-restore-drill = {
+            description = "Легкий звіт: prove that the newest off-site backup can be restored";
+            after = ["network-online.target"];
+            wants = ["network-online.target"];
+            unitConfig = {
+              ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
+              CollectMode = "inactive-or-failed"; # it reports its own failures; the monitor watches drill-ok
+            };
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = lib.getExe drill;
+              TimeoutStartSec = "30min";
+              Nice = 10;
+              IOSchedulingClass = "idle";
+            };
           };
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStart = lib.getExe drill;
-            TimeoutStartSec = "30min";
-            Nice = 10;
-            IOSchedulingClass = "idle";
+          legkyi-retention = {
+            unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
+            serviceConfig = {
+              Type = "oneshot";
+              TimeoutStartSec = "45min";
+            };
+            path = [pkgs.restic];
+            script = ''
+              set -eu
+              ${restic-env}
+              restic forget --host ${config.networking.hostName} --tag legkyi --keep-last 24 --keep-hourly 48 --keep-daily 30 --keep-weekly 12 --keep-monthly 24 --prune
+            '';
+          };
+          restic-backups-legkyi = {
+            # not set up yet: skip quietly instead of failing every time
+            unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
+            # no onFailure: with R2 down it would send a message every 5 minutes. The monitor reports the failed unit once
+            # and alerts when the last good backup is over 90 minutes old.
+            serviceConfig = {
+              ExecCondition = lib.getExe due;
+              ExecStartPost = ["${uploaded}"];
+              TimeoutStartSec = "20min"; # a hung upload must not stop all later ones
+            };
           };
         };
-        timers.legkyi-restore-drill = {
-          wantedBy = ["timers.target"];
-          timerConfig = {
-            OnCalendar = "Sun *-*-* 04:32:00";
-            Persistent = true;
+        timers = {
+          legkyi-restore-drill = {
+            wantedBy = ["timers.target"];
+            timerConfig = {
+              OnCalendar = "Sun *-*-* 04:32:00";
+              Persistent = true;
+            };
           };
-        };
-        services.restic-backups-legkyi = {
-          # not set up yet: skip quietly instead of failing every time
-          unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
-          # no onFailure: with R2 down it would send a message every 5 minutes. The monitor reports the failed unit once
-          # and alerts when the last good backup is over 90 minutes old.
-          serviceConfig = {
-            ExecCondition = lib.getExe due;
-            ExecStartPost = ["${uploaded}"];
-            TimeoutStartSec = "20min"; # a hung upload must not stop all later ones
+          legkyi-retention = {
+            wantedBy = ["timers.target"];
+            timerConfig = {
+              OnCalendar = "Sat *-*-* 03:13:00";
+              Persistent = true;
+            };
           };
         };
       };
@@ -448,7 +527,6 @@ _: {
         backupPrepareCommand = lib.getExe stage;
         paths = [kit];
         extraBackupArgs = ["--tag" "legkyi" "--host" config.networking.hostName];
-        pruneOpts = ["--keep-last 24" "--keep-hourly 48" "--keep-daily 30" "--keep-weekly 12" "--keep-monthly 24"];
         timerConfig = {
           OnCalendar = "*:0/5";
           RandomizedDelaySec = "30s";

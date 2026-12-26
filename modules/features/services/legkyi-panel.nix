@@ -5,9 +5,8 @@
 #   sudo legkyi-panel-allow <login>     let a tailnet user in (the file is read on every request)
 #   GET  /api/card                      the home card as JSON (?slideshow=1 adds the Drive folder count)
 #   GET  /api/details, /api/problems    the text of the bot's Details / Problems screens
-#   POST /api/action                    {"name", "arg"?, "confirm"?}: refresh, dev_up, dev_down, mute, deploy,
-#                                       rollback, restart_app, slide_clear; the dangerous ones need confirm=true
-#   GET  /api/action?name=..&arg=..&confirm=1 with the header "X-Verb: POST" counts as a POST (plain GETs never act)
+#   POST /api/action {"name", "arg"?, "nonce"?}. Requires membership in both allowed-logins and operators.
+#   Resubmit a 409 challenge only after explicit consent. One use, 180 seconds. GET never acts.
 # It reads the state the bot reads (health writes it every minute); nothing is duplicated.
 _: {
   flake.nixosModules.legkyi-panel = {
@@ -32,6 +31,7 @@ _: {
       import json
       import os
       import re
+      import secrets
       import socket
       import socketserver
       import subprocess
@@ -44,6 +44,7 @@ _: {
       PORT = int(E("PANEL_PORT", "8300"))
       STATE = E("PANEL_STATE", "${monitorState}")
       ALLOWED = E("PANEL_ALLOWED", "${allowedFile}")
+      OPERATORS = E("PANEL_OPERATORS", "${panelState}/operators")
       HOSTS = E("PANEL_HOSTS", "${panelState}/hosts")
       HOST_KEYS = ("name", "kernel", "os", "uptime", "load", "cpus", "mem", "disk", "generations", "generation_count", "reboot_needed")
       APP_CURRENT = E("PANEL_APP_CURRENT", "${app.dataDir}/app/current")
@@ -158,9 +159,11 @@ _: {
               pass
           if at == 0:
               state = "waiting"
-          elif now() - at > 600:
+          elif len(parts) != 4 or parts[2] != "complete" or not re.fullmatch(r"[0-9]{1,3}", parts[3]) or int(parts[3]) < 7 or not 0 <= ok <= int(parts[3]):
+              state = "unknown"
+          elif not 0 <= now() - at <= 600:
               state = "stale"
-          elif failing:
+          elif failing or ok != int(parts[3]):
               state = "problems"
           else:
               state = "ok"
@@ -359,7 +362,7 @@ _: {
 
       # ---- actions: name -> (needs confirm, question)
       DANGEROUS = {
-          "deploy": lambda a: "Deploy %s to production? Staging check and backups first; it rolls back by itself if the new build is not healthy." % a,
+          "deploy": lambda a: "Deploy %s to production? Staging check and backups first; Automatic reversal requires a verified compatible build." % a,
           "rollback": lambda a: "Roll back to %s?" % (previous_build(live_build()) or "the previous build"),
           "restart_app": lambda a: "Restart the app?",
           "slide_clear": lambda a: "Empty the Drive folder Slideshow? The files go to Drive's trash (deleted for good after 30 days).",
@@ -378,12 +381,25 @@ _: {
           return 500, {"ok": False, "message": "It did not start: " + out.strip()[:200]}
 
 
-      def do_action(name, arg, confirm):
+      challenges = {}
+
+
+      def do_action(login, name, arg, nonce):
+          if login not in allowed_logins(OPERATORS):
+              return 403, {"ok": False, "message": "operator required"}
           if name not in NAMES:
               return 404, {"ok": False, "message": "unknown action"}
-          if name in DANGEROUS and not confirm:
-              return 409, {"ok": False, "need_confirm": True, "question": DANGEROUS[name](arg)}
           with lock:
+              if name == "slide_clear":
+                  return 403, {"ok": False, "message": "clear disabled pending owner approval"}
+              if name in DANGEROUS:
+                  live = live_build()
+                  binding = (name, arg, live, previous_build(live), new_release(kv(RELEASE_INFO)))
+                  pending = challenges.pop(login, None)
+                  if not isinstance(nonce, str) or not pending or pending[0] != binding or time.monotonic() >= pending[1] or nonce != pending[2]:
+                      token = secrets.token_urlsafe(32)
+                      challenges[login] = (binding, time.monotonic() + 180, token)
+                      return 409, {"ok": False, "need_confirm": True, "nonce": token, "question": DANGEROUS[name](arg)}
               if name == "refresh":
                   return systemctl_start("legkyi-monitor.service", "Checked.")
               if name in ("dev_up", "dev_down"):
@@ -420,22 +436,12 @@ _: {
                   if rc == 0:
                       return 200, {"ok": True, "message": "Restarting the app."}
                   return 500, {"ok": False, "message": "The restart did not start: " + out.strip()[:200]}
-              if name == "slide_clear":
-                  if not os.path.exists(SLIDE_CONF) or os.path.getsize(SLIDE_CONF) == 0:
-                      return 400, {"ok": False, "message": "Slideshow is not set up (sudo slideshow-setup)"}
-                  if DRY:
-                      return 200, {"ok": True, "message": "dry run: rclone delete"}
-                  rc, out = run(["rclone", "--config", SLIDE_CONF, "--cache-dir", "/tmp/rclone", "--low-level-retries", "3", "delete", SLIDE_DIR], 150)
-                  slide_cache["at"] = 0
-                  if rc == 0:
-                      return 200, {"ok": True, "message": "Emptied. The files are in Drive's trash for 30 days."}
-                  return 500, {"ok": False, "message": "Emptying Slideshow failed."}
           return 500, {"ok": False, "message": "unhandled"}
 
 
-      def allowed_logins():
+      def allowed_logins(path=ALLOWED):
           out = set()
-          for line in read(ALLOWED).splitlines():
+          for line in read(path).splitlines():
               line = line.strip()
               if line and not line.startswith("#"):
                   out.add(line.lower())
@@ -471,10 +477,7 @@ _: {
                   return
               q = parse_qs(u.query)
               if u.path == "/api/action":
-                  if (self.headers.get("X-Verb") or "").upper() != "POST":
-                      return self.send(405, {"ok": False, "message": "use POST (or GET with X-Verb: POST)"})
-                  g = lambda k: (q.get(k) or [None])[0]
-                  return self.act(g("name"), g("arg"), (g("confirm") or "").lower() in ("1", "true", "yes"))
+                  return self.send(405, {"ok": False, "message": "use POST"})
               if u.path == "/api/card":
                   return self.send(200, card(bool(q.get("slideshow"))))
               if u.path == "/api/details":
@@ -490,23 +493,26 @@ _: {
               if u.path != "/api/action":
                   return self.send(404, {"ok": False, "message": "not found"})
               # a browser page on another site cannot send application/json without a preflight we never answer
-              if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
+              if self.headers.get_content_type() != "application/json":
                   return self.send(415, {"ok": False, "message": "Content-Type must be application/json"})
               try:
                   n = int(self.headers.get("Content-Length") or 0)
-                  j = json.loads(self.rfile.read(min(n, 8192)) or b"{}")
+                  if not 0 < n <= 8192:
+                      raise ValueError
+                  j = json.loads(self.rfile.read(n))
                   if not isinstance(j, dict):
                       raise ValueError
               except ValueError:
                   return self.send(400, {"ok": False, "message": "bad JSON"})
               arg = j.get("arg")
-              self.act(j.get("name"), arg if isinstance(arg, str) else None, j.get("confirm") is True)
+              self.act(j.get("name"), arg if isinstance(arg, str) else None, j.get("nonce"))
 
-          def act(self, name, arg, confirm):
+          def act(self, name, arg, nonce):
               if not isinstance(name, str):
                   return self.send(400, {"ok": False, "message": "name is required"})
-              code, obj = do_action(name, arg, confirm)
-              print("action %s arg=%s confirm=%s -> %d" % (name, arg, confirm, code), flush=True)
+              login = self.headers["Tailscale-User-Login"].strip().lower()
+              code, obj = do_action(login, name, arg, nonce)
+              print(json.dumps({"operator": login, "action": name, "target": arg, "status": code}), flush=True)
               self.send(code, obj)
 
 
@@ -556,7 +562,7 @@ _: {
       text = ''
         # wait (up to 2 min) until tailscaled is logged in
         for _ in $(seq 1 60); do
-          tailscale status --json 2>/dev/null | grep -q '"BackendState": *"Running"' && break
+          tailscale status --json 2>/dev/null | grep '"BackendState": *"Running"' >/dev/null && break
           sleep 2
         done
         # --bg keeps the setting across restarts, so this is idempotent. Without tailnet HTTPS certs it asks to enable
@@ -665,6 +671,7 @@ _: {
         tmpfiles.rules = [
           "d ${panelState} 0700 root root -"
           "d ${panelState}/hosts 0700 root root -"
+          "f ${panelState}/operators 0600 root root -"
           "f ${allowedFile} 0600 root root -"
         ];
         services = {

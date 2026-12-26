@@ -13,7 +13,7 @@
 #   app/legkyi   the dev program (root-owned: dev cannot modify it)
 #   test-data/   the test database (0700, user legkyi-dev): created empty once, kept between runs
 #   info         what is running (ref, started)
-# It is built in its own worktree (~/.cache/legkyi-build/dev-worktree), never prod's deploy worktree or checkout.
+# Build scripts run from a tracked archive in a separate transient systemd service.
 #
 # Reached through the production tunnel's public hostname dev.<domain> → http://127.0.0.1:8200 (Cloudflare
 # dashboard). The dev build itself (config.Dev on the dev branch) listens on 127.0.0.1 only, never starts a
@@ -65,7 +65,12 @@ _: {
       name = "legkyi-dev-start";
       runtimeInputs = with pkgs; [coreutils curl findutils gnugrep systemd];
       text = ''
-        binary=$1 what=$2
+        what=$1
+        [[ "$what" =~ ^[A-Za-z0-9_./@-]+$ ]] || exit 2
+        binary="$(mktemp)"
+        trap 'rm -f "$binary"' EXIT
+        head -c 256M >"$binary"
+        [ -s "$binary" ] || exit 1
         if systemctl is-active --quiet ${unit}.service; then
           touch ${root}/restarting
           systemctl stop ${unit}.service || true
@@ -101,7 +106,7 @@ _: {
 
         for _ in $(seq 1 45); do
           sleep 2
-          if curl -fsS --max-time 3 http://127.0.0.1:${toString port}/healthz 2>/dev/null | grep -q '"test_data":"1"'; then
+          if curl -fsS --max-time 3 http://127.0.0.1:${toString port}/healthz 2>/dev/null | grep '"test_data":"1"' >/dev/null; then
             printf 'ref=%s\nstarted=%s\n' "$what" "$(date '+%Y-%m-%d %H:%M')" >${root}/info
             echo "DEV is up: ${url} on test data$fresh (stops by itself in 8 h; legkyi-dev-down to stop now)"
             ${notify} -d dev-up || true
@@ -144,25 +149,17 @@ _: {
         commit="$(git -C "$src" rev-parse --verify -q "origin/$ref^{commit}" || git -C "$src" rev-parse --verify -q "$ref^{commit}")" \
           || { echo "no such branch or commit: $ref" >&2; exit 1; }
         short="$(git -C "$src" rev-parse --short "$commit")"
-        step="checkout"
-        wt="$HOME/.cache/legkyi-build/dev-worktree"
-        if [ -e "$wt/.git" ]; then
-          git -C "$wt" checkout -q --detach -f "$commit"
-          git -C "$wt" clean -fdq
-        else
-          rm -rf "$wt"
-          mkdir -p "$(dirname "$wt")"
-          git -C "$src" worktree prune
-          git -C "$src" worktree add -q --detach "$wt" "$commit"
-        fi
         step="dev check"
-        grep -q 'const Dev = true' "$wt/internal/config/dev.go" 2>/dev/null \
-          || { echo "$ref ($short) is not a dev build (internal/config/dev.go: const Dev = true): refusing to run it as dev" >&2; exit 1; }
-        step="build"
-        echo "== building $ref ($short) in $wt"
-        (cd "$wt" && LEGKYI_VERSION="dev-$short" GOTOOLCHAIN=local bash scripts/build.sh)
+        git -C "$src" show "$commit:internal/config/dev.go" | grep 'const Dev = true' >/dev/null || exit 1
+        step="isolated build"
+        binary="$(mktemp)"
+        # shellcheck disable=SC2024 # stdout belongs to the caller, never root
+        git -C "$src" archive "$commit" | sudo /run/current-system/sw/bin/legkyi-isolated-build "$commit" "dev-$short" >"$binary"
+        chmod 0700 "$binary"
         step="start (test data, health)"
-        sudo ${lib.getExe start} "$wt/dist/legkyi" "$ref@$short"
+        # shellcheck disable=SC2024 # the caller opens the artifact, never root
+        sudo ${lib.getExe start} "$ref@$short" <"$binary"
+        rm -f "$binary"
       '';
     };
 
@@ -181,7 +178,7 @@ _: {
         [ "$(cat "$seen" 2>/dev/null || true)" != "$commit" ] || exit 0
         echo "$commit" >"$seen"
         echo "new commit on dev: $commit"
-        /run/wrappers/bin/sudo -n systemctl start --no-block legkyi-dev-up.service
+        /run/wrappers/bin/sudo -n ${pkgs.systemd}/bin/systemctl start --no-block legkyi-dev-up.service
       '';
     };
 
@@ -251,6 +248,19 @@ _: {
         {
           assertion = config.my.legkyi.enable;
           message = "my.legkyi-dev needs my.legkyi (it builds from its checkout and is reached through its tunnel).";
+        }
+      ];
+      security.sudo.extraRules = [
+        {
+          users = [prod.deployUser];
+          commands =
+            map (command: {
+              inherit command;
+              options = ["NOPASSWD"];
+            }) [
+              (lib.getExe start)
+              "${pkgs.systemd}/bin/systemctl start --no-block legkyi-dev-up.service"
+            ];
         }
       ];
       users = {

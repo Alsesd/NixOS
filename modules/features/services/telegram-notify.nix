@@ -79,15 +79,19 @@ _: {
 
         if [ ! -r ${envFile} ]; then
           echo "telegram-notify: ${envFile} missing or unreadable, message not sent: $msg" >&2
+          [ "''${TELEGRAM_REQUIRE_ACK:-}" != 1 ] || exit 1
           exit 0
         fi
         TELEGRAM_BOT_TOKEN="$(envkey TELEGRAM_BOT_TOKEN)"
         TELEGRAM_CHAT_ID="$(envkey TELEGRAM_CHAT_ID)"
         if [ -z "''${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "''${TELEGRAM_CHAT_ID:-}" ]; then
           echo "telegram-notify: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set, message not sent: $msg" >&2
+          [ "''${TELEGRAM_REQUIRE_ACK:-}" != 1 ] || exit 1
           exit 0
         fi
 
+        [[ "$TELEGRAM_BOT_TOKEN" =~ ^[0-9]+:[a-zA-Z0-9_-]+$ ]] || exit 1
+        [[ "$TELEGRAM_CHAT_ID" =~ ^-?[0-9]+$ ]] || exit 1
         # TELEGRAM_EXTRA_CHAT_IDS: more chats (space or comma separated) that get every message too.
         # telegram-setup never touches that key.
         chats="$TELEGRAM_CHAT_ID $(envkey TELEGRAM_EXTRA_CHAT_IDS | tr ',' ' ')"
@@ -111,7 +115,7 @@ _: {
         }
 
         if [ -n "$done_key" ]; then
-          for c in $chats; do forget "$done_key" "$c"; done
+          for c in $chats; do [[ "$c" =~ ^-?[0-9]+$ ]] && forget "$done_key" "$c"; done
           exit 0
         fi
 
@@ -125,7 +129,7 @@ _: {
               --data-urlencode "chat_id=$1" \
               --data-urlencode "text=$msg" \
               --data-urlencode "disable_notification=$silent" \
-              --data-urlencode "disable_web_page_preview=true" "''${extra[@]}")"; then
+              --data-urlencode "disable_web_page_preview=true" "''${extra[@]}")" && jq -e ' .ok == true and (.result.message_id | type == "number")' <<<"$resp" >/dev/null; then
               if [ -n "$key" ]; then
                 forget "$key" "$1"
                 id="$(jq -r '.result.message_id // empty' <<<"$resp" 2>/dev/null)" || id=""
@@ -137,10 +141,14 @@ _: {
             sleep $((attempt * 5))
           done
           echo "telegram-notify: giving up on chat $1 after 5 attempts: $msg" >&2
+          return 1
         }
+        delivered=false
         for c in $chats; do
-          sendto "$c"
+          [[ "$c" =~ ^-?[0-9]+$ ]] || continue
+          if sendto "$c"; then delivered=true; fi
         done
+        if [ "''${TELEGRAM_REQUIRE_ACK:-}" = 1 ]; then "$delivered"; fi
         exit 0 # an unreachable Telegram must never fail the unit that called us
       '';
     };
