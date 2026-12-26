@@ -31,7 +31,7 @@ in {
         enable = true; # legkyi-dev-up / -down / -reset (or the bot); a new commit on dev starts it too; on test data only
         url = "https://dev.mourningreport.pp.ua";
       };
-      agent-sessions.enable = true; # Claude Remote Control + Codex in tmux, from boot
+      agent-sessions.enable = false; # No unattended agent with deployment privileges.
       remote-builders.auto = true; # offload to desktop/laptop, build here only if both are offline
     };
 
@@ -87,7 +87,7 @@ in {
 
     # Outgoing SSH (pinned host keys):
     # - github.com: per-repo deploy key. ~/.ssh/github_emr is generated on the server and never
-    #   committed; its public half is a write-enabled deploy key in the EasyMourningReport repo.
+    #   committed; its public half is a read-only deploy key (rotate before activation) in the EasyMourningReport repo.
     # (remote builders: see modules/features/system/remote-builders.nix)
     programs.ssh.knownHosts."github.com" = {
       hostNames = ["github.com"];
@@ -108,8 +108,8 @@ in {
     # never in this public repo. Keep this true, or rebuilds would wipe them.
     users.mutableUsers = true;
 
-    # SSH is key-only, so sudo does not ask for a password.
-    security.sudo.wheelNeedsPassword = false;
+    # Confirm console and password access before activation. Automation only gets named helpers.
+    security.sudo.wheelNeedsPassword = true;
 
     services.fail2ban = {
       enable = true;
@@ -122,7 +122,7 @@ in {
     # Builds are offloaded to the desktop/laptop builders (remote-builders module);
     # if they are offline, Nix builds locally. /root/.ssh/nixremote is generated on the server.
     nix = {
-      settings.trusted-users = ["root" "@wheel"];
+      settings.trusted-users = ["root"];
       gc = {
         automatic = true;
         dates = "weekly";
