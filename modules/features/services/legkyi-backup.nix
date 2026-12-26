@@ -459,58 +459,62 @@ _: {
           "d ${state} 0700 root root - -"
           "R! /var/lib/legkyi-drill.* - - - - -" # at boot: a copy of the data left by a drill that was cut off
         ];
-        services.legkyi-restore-drill = {
-          description = "Легкий звіт: prove that the newest off-site backup can be restored";
-          after = ["network-online.target"];
-          wants = ["network-online.target"];
-          unitConfig = {
-            ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
-            CollectMode = "inactive-or-failed"; # it reports its own failures; the monitor watches drill-ok
+        services = {
+          legkyi-restore-drill = {
+            description = "Легкий звіт: prove that the newest off-site backup can be restored";
+            after = ["network-online.target"];
+            wants = ["network-online.target"];
+            unitConfig = {
+              ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
+              CollectMode = "inactive-or-failed"; # it reports its own failures; the monitor watches drill-ok
+            };
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = lib.getExe drill;
+              TimeoutStartSec = "30min";
+              Nice = 10;
+              IOSchedulingClass = "idle";
+            };
           };
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStart = lib.getExe drill;
-            TimeoutStartSec = "30min";
-            Nice = 10;
-            IOSchedulingClass = "idle";
+          legkyi-retention = {
+            unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
+            serviceConfig = {
+              Type = "oneshot";
+              TimeoutStartSec = "45min";
+            };
+            path = [pkgs.restic];
+            script = ''
+              set -eu
+              ${restic-env}
+              restic forget --host ${config.networking.hostName} --tag legkyi --keep-last 24 --keep-hourly 48 --keep-daily 30 --keep-weekly 12 --keep-monthly 24 --prune
+            '';
+          };
+          restic-backups-legkyi = {
+            # not set up yet: skip quietly instead of failing every time
+            unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
+            # no onFailure: with R2 down it would send a message every 5 minutes. The monitor reports the failed unit once
+            # and alerts when the last good backup is over 90 minutes old.
+            serviceConfig = {
+              ExecCondition = lib.getExe due;
+              ExecStartPost = ["${uploaded}"];
+              TimeoutStartSec = "20min"; # a hung upload must not stop all later ones
+            };
           };
         };
-        timers.legkyi-restore-drill = {
-          wantedBy = ["timers.target"];
-          timerConfig = {
-            OnCalendar = "Sun *-*-* 04:32:00";
-            Persistent = true;
+        timers = {
+          legkyi-restore-drill = {
+            wantedBy = ["timers.target"];
+            timerConfig = {
+              OnCalendar = "Sun *-*-* 04:32:00";
+              Persistent = true;
+            };
           };
-        };
-        services.legkyi-retention = {
-          unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
-          serviceConfig = {
-            Type = "oneshot";
-            TimeoutStartSec = "45min";
-          };
-          path = [pkgs.restic];
-          script = ''
-            set -eu
-            ${restic-env}
-            restic forget --host ${config.networking.hostName} --tag legkyi --keep-last 24 --keep-hourly 48 --keep-daily 30 --keep-weekly 12 --keep-monthly 24 --prune
-          '';
-        };
-        timers.legkyi-retention = {
-          wantedBy = ["timers.target"];
-          timerConfig = {
-            OnCalendar = "Sat *-*-* 03:13:00";
-            Persistent = true;
-          };
-        };
-        services.restic-backups-legkyi = {
-          # not set up yet: skip quietly instead of failing every time
-          unitConfig.ConditionPathExists = ["${conf}/password" "${conf}/repository" "${conf}/r2.env"];
-          # no onFailure: with R2 down it would send a message every 5 minutes. The monitor reports the failed unit once
-          # and alerts when the last good backup is over 90 minutes old.
-          serviceConfig = {
-            ExecCondition = lib.getExe due;
-            ExecStartPost = ["${uploaded}"];
-            TimeoutStartSec = "20min"; # a hung upload must not stop all later ones
+          legkyi-retention = {
+            wantedBy = ["timers.target"];
+            timerConfig = {
+              OnCalendar = "Sat *-*-* 03:13:00";
+              Persistent = true;
+            };
           };
         };
       };
