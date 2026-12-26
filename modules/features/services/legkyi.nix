@@ -291,7 +291,7 @@ _: {
           fi
           systemctl stop legkyi-staging.service
           [ -f "$st/reports.db" ] && [ ! -L "$st/reports.db" ] || exit 1
-          [ "$(runuser -u legkyi-stage -- ${pkgs.sqlite}/bin/sqlite3 -readonly "$st/reports.db" 'SELECT min_read,min_write FROM data_compat WHERE id=1')" = '1|1' ] || exit 1
+          [ "$(setpriv --reuid=legkyi-stage --regid=legkyi-stage --clear-groups -- ${pkgs.sqlite}/bin/sqlite3 -readonly "$st/reports.db" 'SELECT min_read,min_write FROM data_compat WHERE id=1')" = '1|1' ] || exit 1
           (cd "$app/$id" && sha256sum legkyi >contract-v1)
           echo "staging: healthy"
           cleanup

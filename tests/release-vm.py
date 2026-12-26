@@ -12,13 +12,19 @@ machine.fail("su -s /bin/sh operator -c 'sudo -n id'")
 machine.fail("su -s /bin/sh legkyi-stage -c 'test -r /var/lib/legkyi'")
 
 
+installer = run("readlink -f /run/current-system/sw/bin/legkyi-install").strip()
+print(installer, run("sudo -l -U operator"))
+
+
 def deploy(name: str, release: str) -> None:
     sha = run(f"cat /etc/release/{name}.sha").strip()
     approval = f"/run/legkyi-approvals/{sha}"
-    command = f"su -s /bin/sh operator -c 'sudo -n /run/current-system/sw/bin/legkyi-install {release} {sha} < /etc/release/{name}'"
-    machine.fail(command)
+    command = f"su -s /bin/sh operator -c 'sudo -n {installer} {release} {sha} < /etc/release/{name}'"
+    status, output = machine.execute(command + " 2>&1")
+    assert status != 0 and "Missing independent approval" in output, output
     run(f"echo invalid >{approval}")
-    machine.fail(command)
+    status, output = machine.execute(command + " 2>&1")
+    assert status != 0 and "differs from the approved digest" in output, output
     run(f"sha256sum </etc/release/{name} | cut -d' ' -f1 >{approval}")
     run(command)
     run(f"test ! -e {approval} && test $(readlink {app}/current) = {release}")

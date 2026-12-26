@@ -154,7 +154,7 @@ _: {
         step="isolated build"
         binary="$(mktemp)"
         # shellcheck disable=SC2024 # stdout belongs to the caller, never root
-        git -C "$src" archive "$commit" | sudo /run/current-system/sw/bin/legkyi-isolated-build "$commit" "dev-$short" >"$binary"
+        git -C "$src" archive "$commit" | sudo "$(readlink -f /run/current-system/sw/bin/legkyi-isolated-build)" "$commit" "dev-$short" >"$binary"
         chmod 0700 "$binary"
         step="start (test data, health)"
         # shellcheck disable=SC2024 # the caller opens the artifact, never root

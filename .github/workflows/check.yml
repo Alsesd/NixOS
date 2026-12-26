@@ -55,5 +55,7 @@ jobs:
             accept-flake-config = false
       - name: Pinned production-marker parity and synthetic binaries
         run: bash tests/build-fixtures.sh emr-source "$RUNNER_TEMP/rc-artifacts"
+      - name: HTTP upgrade and backward-write compatibility
+        run: python3 tests/upgrade.py "$RUNNER_TEMP/rc-artifacts"
       - name: Boot disposable guest and exercise real installer, rollback and recovery
         run: bash tests/verify-vm.sh "$RUNNER_TEMP/rc-artifacts"
