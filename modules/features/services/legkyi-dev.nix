@@ -253,13 +253,14 @@ _: {
       security.sudo.extraRules = [
         {
           users = [prod.deployUser];
-          commands = map (command: {
-            inherit command;
-            options = ["NOPASSWD"];
-          }) [
-            (lib.getExe start)
-            "${pkgs.systemd}/bin/systemctl start --no-block legkyi-dev-up.service"
-          ];
+          commands =
+            map (command: {
+              inherit command;
+              options = ["NOPASSWD"];
+            }) [
+              (lib.getExe start)
+              "${pkgs.systemd}/bin/systemctl start --no-block legkyi-dev-up.service"
+            ];
         }
       ];
       users = {

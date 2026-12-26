@@ -465,16 +465,17 @@ _: {
       security.sudo.extraRules = [
         {
           users = [cfg.deployUser];
-          commands = map (command: {
-            inherit command;
-            options = ["NOPASSWD"];
-          }) [
-            (lib.getExe builder)
-            (lib.getExe install)
-            (lib.getExe liveCommit)
-            "${pkgs.coreutils}/bin/readlink ${dir}/app/current"
-            notify
-          ];
+          commands =
+            map (command: {
+              inherit command;
+              options = ["NOPASSWD"];
+            }) [
+              (lib.getExe builder)
+              (lib.getExe install)
+              (lib.getExe liveCommit)
+              "${pkgs.coreutils}/bin/readlink ${dir}/app/current"
+              notify
+            ];
         }
       ];
 
