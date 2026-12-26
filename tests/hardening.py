@@ -28,6 +28,11 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / 'operators').write_text('operator\n')
     scope = {'__name__': 'fixture'}
     exec(compile(panel, 'panel.py', 'exec'), scope)
+    for build in ['1-good', '2-failed', '3-live']:
+        (root / build).mkdir()
+        if build != '2-failed':
+            (root / build / 'contract-v1').touch()
+    assert scope['previous_build']('3-live') == '1-good'
     now = scope['now']()
     for summary, expected in [(f'{now} 1', 'unknown'), (f'{now} 0 incomplete 0', 'unknown'),
                               (f'{now-601} 7 complete 7', 'stale'), (f'{now} 6 complete 7', 'problems'),

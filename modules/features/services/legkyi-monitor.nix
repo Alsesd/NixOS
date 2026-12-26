@@ -868,7 +868,7 @@ _: {
 
         previous_build() { # LIVE
           [ -n "$1" ] || return 0
-          find ${app.dataDir}/app -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | grep -A1 -x -F "$1" | sed -n 2p || true
+          find ${app.dataDir}/app -mindepth 1 -maxdepth 1 -type d -exec test -f '{}/contract-v1' \; -printf '%f\n' | LC_ALL=C sort -r | grep -A1 -x -F "$1" | sed -n 2p || true
         }
 
         # what a confirmed button starts; prints the short answer shown over the chat

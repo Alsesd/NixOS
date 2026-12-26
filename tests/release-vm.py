@@ -47,8 +47,12 @@ with subtest("upgrade legacy DB and reject an unmarked writer"):
     run(f"sqlite3 {db} 'INSERT INTO rc_probe VALUES(31)'")
 
 with subtest("exercise compatible fallback after new writes"):
+    for i in range(6):
+        run(f"mkdir {app}/1-rejected-{i}")
     deploy("candidate", "2-candidate")
-    run("legkyi-rollback 1-fallback")
+    run(f"test -f {app}/1-fallback/contract-v1")
+    run("legkyi-rollback")
+    run(f"test $(readlink {app}/current) = 1-fallback")
     run(health)
     run(f"sqlite3 -readonly {db} 'SELECT sum(n) FROM rc_probe' | grep -Fx 42")
     run("legkyi-rollback 2-candidate")

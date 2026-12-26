@@ -16,6 +16,8 @@ Review branch only. Do not switch a live machine on the strength of an evaluatio
 3. Staging proves empty startup, health and contract creation. Separately rehearse upgrades with synthetic old fixtures including queued pushes and signed orders. Confirm the last local backup, acknowledged off-site upload and restore drill before allowing writes. Inspect the current and prior build digests, the contract and the actual running version afterwards. Never trust the tag alone.
 4. A health failure permits reversal only to a matching contract-v1 artifact with a verified checksum. For an unmarked legacy writer or later incompatible contract, isolate ingress, retain all databases, sidecars and builds and fix forward. Avoid automatic database reversal. Practice simultaneous backup, rollout and restore lock contention and failed service activation.
 
+Unmarked failed attempts are retained for diagnosis outside the five verified release slots. Check free space and review them individually before any separately authorized cleanup. Never remove the active release or the rehearsed fallback.
+
 ## Explicit recovery procedure
 
 1. Obtain owner approval for the snapshot and lost-write interval. Freeze ingress, the watchdog, timers and deploy automation. Capture a separate current kit, reconcile later transactions and verify custody of the restic password. Restore first to a disposable host. Inspect manifest hashes, SQLite integrity, foreign keys and version. Use only trusted archives and a separately installed matching executable with its contract-v1 checksum. Older kits need an offline migration rehearsal. Never copy an unreviewed executable into service.
@@ -30,7 +32,7 @@ Use a disposable x86_64 Linux runner with KVM, Nix flakes, Git, Node 22, Go 1.26
 ```bash
 set -euo pipefail
 emr="$(realpath ../EasyMourningReport)"
-test "$(git -C "$emr" rev-parse HEAD)" = 9e9d02ec8cb205b8325c7b9bf566177b55232c81
+test "$(git -C "$emr" rev-parse HEAD)" = ca24d03e4db758970e08d7507a70e5bd29767c9c
 work="$(mktemp -d)"
 python3 tests/hardening.py
 nix shell --inputs-from . nixpkgs#restic -c python3 tests/backup-local.py

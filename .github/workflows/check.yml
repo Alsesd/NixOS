@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Alsesd/EasyMourningReport
-          ref: 9e9d02ec8cb205b8325c7b9bf566177b55232c81
+          ref: ca24d03e4db758970e08d7507a70e5bd29767c9c
           path: emr-source
           fetch-depth: 0
           persist-credentials: false

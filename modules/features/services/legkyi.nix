@@ -292,7 +292,6 @@ _: {
           systemctl stop legkyi-staging.service
           [ -f "$st/reports.db" ] && [ ! -L "$st/reports.db" ] || exit 1
           [ "$(setpriv --reuid=legkyi-stage --regid=legkyi-stage --clear-groups -- ${pkgs.sqlite}/bin/sqlite3 -readonly "$st/reports.db" 'SELECT min_read,min_write FROM data_compat WHERE id=1')" = '1|1' ] || exit 1
-          (cd "$app/$id" && sha256sum legkyi >contract-v1)
           echo "staging: healthy"
           cleanup
           trap - EXIT
@@ -320,6 +319,7 @@ _: {
 
         printf 'commit=%s\nbuilt=%s\n' "$commit" "$(date -Is)" >"$app/$id/BUILD"
         rm "$approval"
+        (cd "$app/$id" && sha256sum legkyi >contract-v1)
         if ! switch "$id"; then
           # Preserve the failed candidate for diagnosis. Revoke eligibility for rollback.
           rm -f "$app/$id/contract-v1"
@@ -327,9 +327,9 @@ _: {
           [ "$live" = "$id" ] || echo "Failed candidate retained for review: $id" >&2
           exit 1
         fi
-        # keep the newest 5 builds, never the live one
+        # keep five verified builds. Unmarked diagnostic directories never consume fallback slots
         live="$(readlink "$app/current")"
-        find "$app" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | tail -n +6 | while read -r old; do
+        find "$app" -mindepth 1 -maxdepth 1 -type d -exec test -f '{}/contract-v1' \; -printf '%f\n' | LC_ALL=C sort -r | tail -n +6 | while read -r old; do
           [ "$old" = "$live" ] || rm -rf "''${app:?}/$old"
         done
       '';
@@ -404,7 +404,7 @@ _: {
 
     rollback = pkgs.writeShellApplication {
       name = "legkyi-rollback";
-      runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils util-linux sqlite];
+      runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils util-linux sqlite gnused];
       text = ''
         if [ "$(id -u)" -ne 0 ]; then exec sudo "$0" "$@"; fi
         ${activate}
@@ -412,7 +412,7 @@ _: {
         if [ $# -gt 0 ]; then
           target=$1
         else
-          target="$(find "$app" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | grep -A1 -x -F "$live" | sed -n 2p)"
+          target="$(find "$app" -mindepth 1 -maxdepth 1 -type d -exec test -f '{}/contract-v1' \; -printf '%f\n' | LC_ALL=C sort -r | grep -A1 -x -F "$live" | sed -n 2p)"
         fi
         if [ -z "$target" ] || [ ! -x "$app/$target/legkyi" ]; then
           echo "No build to roll back to (live: $live). Builds:" >&2

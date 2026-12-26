@@ -6,7 +6,7 @@ out="$(realpath -m "$2")"
 mkdir -p "$out"
 base=810200e31a13da01e94c99622e9ca0a57ac1eb74
 fallback=77d06c92ca79bccd0738e54b9ff4ae43d5fdfec1
-candidate=9e9d02ec8cb205b8325c7b9bf566177b55232c81
+candidate=ca24d03e4db758970e08d7507a70e5bd29767c9c
 markers=(frontend/index.html frontend/src/platform/dev/dev.ts internal/assets/static/manifest.webmanifest internal/config/dev.go)
 for name in legacy fallback candidate; do
   case "$name" in

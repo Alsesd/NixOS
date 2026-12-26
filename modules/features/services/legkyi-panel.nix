@@ -112,7 +112,11 @@ _: {
           if not live:
               return None
           try:
-              names = sorted((d for d in os.listdir(APP_DIR) if os.path.isdir(os.path.join(APP_DIR, d))), reverse=True)
+              names = sorted([
+                  d for d in os.listdir(APP_DIR)
+                  if not os.path.islink(os.path.join(APP_DIR, d))
+                  and os.path.isfile(os.path.join(APP_DIR, d, "contract-v1"))
+              ], reverse=True)
           except OSError:
               return None
           if live in names:
