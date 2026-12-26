@@ -1,5 +1,5 @@
 # Every push and pull request: evaluate every host in inventory.nix and run the flake's checks
-# (statix, deadnix, alejandra). Nothing is built or deployed beyond what evaluation needs.
+# (statix, deadnix, alejandra). Public PRs also build disposable EMR fixtures and a VM.
 name: check
 
 on:
@@ -23,6 +23,8 @@ jobs:
         with:
           extra_nix_config: |
             accept-flake-config = false
+      - name: Disposable local restic backup and restore
+        run: nix shell --inputs-from . nixpkgs#restic -c python3 tests/backup-local.py
       - name: nix flake check
         run: nix flake check --print-build-logs --keep-going
 
@@ -59,3 +61,26 @@ jobs:
         run: python3 tests/upgrade.py "$RUNNER_TEMP/rc-artifacts"
       - name: Boot disposable guest and exercise real installer, rollback and recovery
         run: bash tests/verify-vm.sh "$RUNNER_TEMP/rc-artifacts"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      - name: Dev browser signer workflow with disposable accounts
+        env:
+          CHROMIUM_PATH: /usr/bin/google-chrome
+        run: |
+          (cd emr-source/frontend && npm ci --no-audit && npm run build)
+          (cd emr-source && go build -o "$RUNNER_TEMP/rc-dev" ./cmd/server)
+          LEGKYI_E2E_BINARY="$RUNNER_TEMP/rc-dev" uv run tests/signer-browser.py
+
+  build-vps-closure:
+    if: github.event_name == 'pull_request' && github.repository == 'Alsesd/NixOS' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399
+        with:
+          extra_nix_config: |
+            accept-flake-config = false
+      - name: Build the host closure locally without activation
+        run: nix build --no-link --print-out-paths .#nixosConfigurations.vps-emr.config.system.build.toplevel

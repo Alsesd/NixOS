@@ -73,3 +73,32 @@ with subtest("restore real synthetic kit and reject damaged input"):
     machine.fail("legkyi-rollback 1-fallback")
     run(f"rm {state}/restore-pending && systemctl reset-failed legkyi && systemctl start legkyi")
     machine.wait_until_succeeds(health)
+
+with subtest("privilege boundaries, binary transfer and delivery failure"):
+    machine.fail("TELEGRAM_REQUIRE_ACK=1 telegram-notify -k fixture synthetic")
+    machine.fail("su -s /bin/sh operator -c 'sudo -n systemctl stop legkyi'")
+    run(health)
+    run("mkdir -p /tmp/sample/scripts && cp /etc/release/fallback /tmp/sample/payload")
+    run(
+        "printf '%s\\n' 'set -eu' 'test $(id -u) != 0' 'test ! -r /var/lib/legkyi/reports.db' "
+        "'test ! -e /run/wrappers/bin/sudo' 'test ! -e /home/operator/.private' "
+        "'mkdir dist' 'cp payload dist/legkyi' >/tmp/sample/scripts/build.sh"
+    )
+    run("touch /home/operator/.private")
+    run(
+        "su -s /bin/sh operator -c 'cd /home/operator && cp -r /tmp/sample upstream && cd upstream && "
+        "git init -b main && git add . && git -c user.name=test -c user.email=test@example.invalid commit -m fixture && "
+        "git tag Soup.V1 && cd .. && git clone upstream EasyMourningReport'"
+    )
+    sha = run("su -s /bin/sh operator -c 'git -C /home/operator/upstream rev-parse HEAD'").strip()
+    deploy_tag = "su -s /bin/sh operator -c 'legkyi-deploy --tag Soup.V1'"
+    status, output = machine.execute(deploy_tag + " 2>&1")
+    assert status != 0 and "Missing independent approval" in output, output
+    cached = f"/home/operator/.cache/legkyi-candidates/{sha}-Soup.V1"
+    run(f"cmp /etc/release/fallback {cached}")
+    run(f"sha256sum </etc/release/fallback | cut -d' ' -f1 >/run/legkyi-approvals/{sha}")
+    run(deploy_tag)
+    run(f"test ! -e {cached} && cmp /etc/release/fallback {app}/current/legkyi")
+    run(health)
+    run("flock /run/legkyi-deploy.lock -c 'if legkyi-rollback 2-candidate; then exit 1; fi'")
+    run(f"cmp /etc/release/fallback {app}/current/legkyi")

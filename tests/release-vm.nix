@@ -19,7 +19,7 @@ in
       # First boot is deliberately empty. Only the test drives activation.
       systemd.targets.legkyi.wantedBy = lib.mkForce [];
       systemd.services.legkyi.serviceConfig.Restart = lib.mkForce "no";
-      environment.systemPackages = [pkgs.sqlite pkgs.curl pkgs.util-linux];
+      environment.systemPackages = [pkgs.sqlite pkgs.curl pkgs.util-linux pkgs.git];
       environment.etc."release".source = artifacts;
       virtualisation = {
         memorySize = 2048;
