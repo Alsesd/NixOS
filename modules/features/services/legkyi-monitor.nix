@@ -25,9 +25,14 @@ _: {
       data=${lib.escapeShellArg app.dataDir}
       envval() { grep -E "^[[:space:]]*$1=" "$data/.env" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '\r"'"'"' ' || true; }
       public_url="$(envval PUBLIC_URL)"
+      if [[ -n "$public_url" && ! "$public_url" =~ ^https://[A-Za-z0-9.-]+/?$ ]]; then public_url="https://invalid.invalid"; fi
       public_url="''${public_url%/}"
-      backup_every="$(envval BACKUP_EVERY_MIN)"
-      backup_every="''${backup_every:-60}"
+      backup_every="$(grep -E '^BACKUP_EVERY_MIN=' "$data/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+      if [[ "$backup_every" =~ ^[0-9]{1,4}$ ]] && (( 10#$backup_every >= 1 && 10#$backup_every <= 1440 )); then
+        backup_every=$((10#$backup_every))
+      else
+        backup_every=60
+      fi
       newest_backup_age_min() {
         local f
         f="$(find "$data/backups" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f1)"
@@ -59,20 +64,26 @@ _: {
         # watchdog below and the state of the other checks must not wait for that (or be lost to the unit's timeout).
         # On EXIT, so that a check that ends the script early cannot swallow alerts already recorded as sent.
         queue=()
-        failing="" oks=0
+        failing="" oks=0 complete=false checked=0 expected=7
+        if ! $dry; then echo "$now 0 incomplete 0" >"$state/summary.new"; mv "$state/summary.new" "$state/summary"; fi
         flush() {
           local m kind name
-          if ! $dry; then # what the card shows
+          if ! $dry && $complete && [ "$checked" -eq "$expected" ]; then # commit only after all checks
             printf '%s' "$failing" >"$state/failing.new" && mv "$state/failing.new" "$state/failing"
-            echo "$now $oks" >"$state/summary.new" && mv "$state/summary.new" "$state/summary"
+            echo "$now $oks complete $checked" >"$state/summary.new" && mv "$state/summary.new" "$state/summary"
           fi
           for m in "''${queue[@]}"; do
             kind="''${m%%|*}" m="''${m#*|}"
             case "$kind" in
-              news) ${notify} -s "$m" ;;
-              over) ${notify} -d "check-$m" ;;
-              alert:*) name="''${kind#alert:}"; ${notify} -k "check-$name" -b "$(alert_buttons "$name")" "$m" ;;
-              *) ${notify} "$m" ;;
+              news) ${notify} -s "$m" || true ;;
+              over) ${notify} -d "check-$m" || true ;;
+              alert:*) name="''${kind#alert:}"; if TELEGRAM_REQUIRE_ACK=1 ${notify} -k "check-$name" -b "$(alert_buttons "$name")" "$m"; then
+                sed -i "s/^alerted=.*/alerted=$now/" "$state/$name"
+                echo sent >"$state/delivery-$name"
+              else
+                echo failed >"$state/delivery-$name"
+              fi ;;
+              *) ${notify} "$m" || true ;;
             esac
           done
         }
@@ -89,6 +100,7 @@ _: {
         # report NAME OK|FAIL DETAIL
         report() {
           local name=$1 status=$2 detail=$3 f="$state/$1" count=0 since=$now alerted=0 muted=0
+          checked=$((checked + 1))
           $verbose && printf '%-14s %-4s %s\n' "$name" "$status" "$detail"
           if $dry; then
             if [ "$status" = OK ]; then echo "✅ $name: $detail"; else echo "❌ $name: $detail"; fi
@@ -106,7 +118,7 @@ _: {
           fi
           [ "$count" -eq 0 ] && since=$now
           count=$((count + 1))
-          [ "$count" -ge "$threshold" ] && failing+="$name"$'\t'"$since"$'\t'"$(tr '\n\t' '  ' <<<"$detail")"$'\n'
+          failing+="$name"$'\t'"$since"$'\t'"$(tr '\n\t' '  ' <<<"$detail")"$'\n'
           muted="$(cat "$state/mute-$name" 2>/dev/null || echo 0)"
           if [ "$count" -ge "$threshold" ] && [ "$muted" -le "$now" ] && { [ "$alerted" -eq 0 ] || [ $((now - alerted)) -ge "$remind" ]; }; then
             if [ "$alerted" -eq 0 ]; then
@@ -114,7 +126,7 @@ _: {
             else
               queue+=("alert:$name|🚨 still failing for $(dur $((now - since))): $name: $detail")
             fi
-            alerted=$now
+            echo queued >"$state/delivery-$name"
           fi
           printf 'count=%s\nsince=%s\nalerted=%s\n' "$count" "$since" "$alerted" > "$f.tmp"
           mv "$f.tmp" "$f"
@@ -136,6 +148,7 @@ _: {
 
         # 3. tunnel: the connector, then the public URL end to end
         if [ -n "$public_url" ]; then
+          expected=$((expected + 2))
           if out="$(curl -fsS --max-time 5 http://127.0.0.1:20241/ready 2>&1)"; then
             report tunnel OK "cloudflared ready: $out"
           else
@@ -191,6 +204,7 @@ _: {
         if [ "$use" -lt 85 ]; then report disk OK "$use% used"; else report disk FAIL "disk $use% full"; fi
         # /boot is its own small partition: when it is full, no new system can be installed
         if [ -d /boot ] && [ "$(stat -c %d /boot)" != "$(stat -c %d /)" ]; then
+          expected=$((expected + 1))
           use="$(df --output=pcent /boot | tail -n1 | tr -dc 0-9)"
           if [ "$use" -lt 85 ]; then report boot OK "/boot $use% used"; else report boot FAIL "/boot $use% full: old system generations need cleaning"; fi
         fi
@@ -208,6 +222,7 @@ _: {
 
         # 9. off-site backup to R2 (once legkyi-backup-setup has run): every 5 minutes when something changed, at least hourly; alert after 90 minutes
         if [ -e /etc/legkyi-backup/repository ]; then
+          expected=$((expected + 2))
           if [ -e /var/lib/legkyi-backup/offsite-ok ]; then
             r2age=$(( (now - $(stat -c %Y /var/lib/legkyi-backup/offsite-ok)) / 60 ))
             if [ "$r2age" -le 90 ]; then report offsite OK "R2 backup $r2age min ago"; else report offsite FAIL "last R2 backup $r2age min ago"; fi
@@ -218,6 +233,8 @@ _: {
           if [ -e /var/lib/legkyi-backup/drill-ok ]; then
             drill=$(( (now - $(stat -c %Y /var/lib/legkyi-backup/drill-ok)) / 86400 ))
             if [ "$drill" -le 15 ]; then report drill OK "backup restore proven $drill d ago"; else report drill FAIL "the last successful restore drill was $drill d ago"; fi
+          else
+            report drill FAIL "no successful restore drill yet"
           fi
         fi
 
@@ -226,10 +243,11 @@ _: {
         if [ -z "$failed" ]; then report units OK "no failed units"; else report units FAIL "failed units: $failed"; fi
 
         $dry && exit 0
+        complete=true
         # Dead man's switch: an outside service (e.g. healthchecks.io) that alerts when these pings stop, because a
         # server that is down cannot report itself. Optional: a line HEARTBEAT_URL=https://... in the app's .env.
         heartbeat="$(envval HEARTBEAT_URL)"
-        if [ -n "$heartbeat" ]; then # on stdin: the address is a secret
+        if [[ "$heartbeat" =~ ^https://[A-Za-z0-9./_?=%:+-]+$ ]]; then
           printf 'url = "%s"\n' "$heartbeat" | curl -K - -fsS -o /dev/null --max-time 10 || echo "heartbeat ping failed" >&2
         fi
       '';
@@ -709,18 +727,20 @@ _: {
         }
 
         home_text() { # CHAT
-          local at=0 ok=0 now n name since detail until new live
+          local at=0 ok=0 phase="" checked=0 now n name since detail until new live
           now="$(date +%s)"
-          read -r at ok <"$state/summary" 2>/dev/null || true
+          read -r at ok phase checked <"$state/summary" 2>/dev/null || true
           if [ "''${at:-0}" = 0 ]; then
             echo "⏳ Waiting for the first health check"
+          elif [ "$phase" != complete ] || [ "$checked" -lt 7 ] || [ "$at" -gt "$now" ]; then
+            echo "⚠️ Incomplete health check"
           elif [ $((now - at)) -gt 600 ]; then
             echo "⚠️ The health checks have not run for $(ago $((now - at)))"
           elif [ -s "$state/failing" ]; then
             n="$(wc -l <"$state/failing")"
             echo "🚨 Problems: $n"
           else
-            echo "✅ All $ok checks are fine"
+            if [ "$ok" = "$checked" ]; then echo "✅ All $ok checks are fine"; else echo "⚠️ Incomplete results"; fi
           fi
           if [ -s "$state/failing" ]; then
             while IFS=$'\t' read -r name since detail; do
@@ -923,7 +943,7 @@ _: {
               answer ""
               name="''${data#ask:deploy:}"
               if [ "$name" != "$(new_release)" ]; then show "$c" release; return 0; fi
-              ask "$c" "deploy:$name" "✅ Deploy $name" "🚀 Deploy $name to production?"$'\n'"Staging check and backups first; it rolls back by itself if the new build is not healthy."
+              ask "$c" "deploy:$name" "✅ Deploy $name" "🚀 Deploy $name to production?"$'\n'"Staging check and backups first; Automatic reversal requires a verified compatible build."
               ;;
             ask:rollback) answer ""; ask "$c" rollback "✅ Roll back" "↩️ Roll back to $(previous_build "$(readlink ${app.dataDir}/app/current)")?" ;;
             ask:dev_up) answer ""; ask "$c" dev_up "✅ Start dev" "🧪 Build and start the newest dev on test data? It takes a few minutes and touches nothing in production." ;;

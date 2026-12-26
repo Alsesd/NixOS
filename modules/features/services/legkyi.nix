@@ -2,15 +2,14 @@
 #
 # NixOS owns the service, user and sandbox; the program itself moves at its own pace (no nixos-rebuild per
 # release). The road to production is described in the repository's docs/deployment.md:
-#   legkyi-deploy --latest         newest Soup.V* tag on origin/main (built in a separate worktree, stamped with the tag)
+#   legkyi-deploy --latest         newest Soup.V* tag on origin/main (built from a tracked archive, stamped with the tag)
 #   legkyi-deploy --tag TAG        that tag; refused unless it is on origin/main
 #   legkyi-deploy --emergency --ref BRANCH   a commit not on main; a daily Telegram reminder until it is merged
-#   legkyi-deploy                  the checkout ~/EasyMourningReport as it is (local work, marked -dirty)
-#   legkyi-deploy --binary FILE    a program built elsewhere
+#   First invocation caches an artifact. Independently approve the digest before repeating the pinned command.
 #   legkyi-rollback [ID]           back to the previous build (or ID); legkyi-builds lists them
-# Every deploy: staging check (the new program must start on a copy of the live database), a verified database
+# Every deploy: staging check (the new program must start on an empty synthetic database), a verified database
 # copy (deploy-backups/) and an off-site R2 snapshot, then an atomic switch: app/current is swapped with a rename,
-# the service restarts, and if /healthz is not ok within a minute the previous build is put back. Newest 5 builds
+# the service restarts, and if /healthz is not ok within a minute only a compatible previous build may return. Newest 5 builds
 # are kept. The Telegram bot offers 🚀 Deploy / ↩️ Rollback to the owner's chat, with a confirmation.
 #
 # Everything lives in /var/lib/legkyi (0700, user legkyi):
@@ -31,10 +30,27 @@ _: {
     dir = cfg.dataDir;
     notify = "/run/current-system/sw/bin/telegram-notify";
 
+    # Only tracked files cross stdin. Build scripts get an ephemeral UID and no checkout, SSH agent or sudo.
+    builder = pkgs.writeShellApplication {
+      name = "legkyi-isolated-build";
+      runtimeInputs = [pkgs.systemd];
+      text = ''
+        [[ "$1" =~ ^[0-9a-f]{40}$ && "$2" =~ ^[A-Za-z0-9._-]+$ ]] || exit 2
+        exec systemd-run --quiet --wait --pipe --collect --service-type=exec \
+          -p DynamicUser=yes -p RestrictSUIDSGID=yes -p KillMode=control-group -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectHome=yes \
+          -p ProtectSystem=strict -p NoNewPrivileges=yes -p MemoryMax=3G -p RuntimeMaxSec=2100 \
+          -p InaccessiblePaths="${dir} -/run/wrappers -/var/lib/legkyi-backup" \
+          -E HOME=/tmp -E GOTOOLCHAIN=local -E LEGKYI_COMMIT="$1" -E LEGKYI_VERSION="$2" \
+          -E PATH=${lib.makeBinPath (with pkgs; [go nodejs_22 curl git bash coreutils gnugrep gnused gnutar gzip findutils gawk])} \
+          ${pkgs.bash}/bin/bash -euc 'cd /tmp; tar -xf -; bash scripts/build.sh >&2; test -f dist/legkyi; test ! -L dist/legkyi; cat dist/legkyi'
+      '';
+    };
+
     prestart = pkgs.writeShellApplication {
       name = "legkyi-prestart";
       runtimeInputs = with pkgs; [coreutils findutils];
       text = ''
+        [ ! -e /var/lib/legkyi-backup/restore-pending ] || { echo "unfinished restore" >&2; exit 1; }
         # files restored or copied in by hand become the service's again; app/ stays root's
         # (the folder too: a restore copied from a root-owned kit used to leave it root's, and the service could not enter)
         chown legkyi:legkyi ${dir}
@@ -57,19 +73,29 @@ _: {
         ${notify} "❌ ''${0##*/}: another deploy, rollback or restore is still running; nothing was done"
         exit 1
       fi
+      [ ! -e /var/lib/legkyi-backup/restore-pending ] || exit 1
       health() {
         for _ in $(seq 1 30); do
           sleep 2
           if systemctl is-active --quiet legkyi.service \
-            && curl -fsS --max-time 3 http://127.0.0.1:${toString cfg.port}/healthz 2>/dev/null | grep -q '"ok"'; then
+            && curl -fsS --max-time 3 http://127.0.0.1:${toString cfg.port}/healthz 2>/dev/null | grep '"ok"' >/dev/null; then
             return 0
           fi
         done
         return 1
       }
+      compatible() {
+        [[ "$1" =~ ^[a-zA-Z0-9._-]+$ && "$1" != .* && "$1" != current ]] || return 1
+        [ -f "$app/$1/contract-v1" ] && (cd "$app/$1" && sha256sum -c contract-v1) || return 1
+        [ ! -e ${dir}/reports.db ] || [ "$(sqlite3 -readonly ${dir}/reports.db "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='data_compat'")" = 0 ] ||
+          [ "$(sqlite3 -readonly ${dir}/reports.db 'SELECT min_read,min_write FROM data_compat WHERE id=1')" = '1|1' ]
+      }
       # switch ID: point app/current at ID atomically, restart, verify; put PREV back on failure
       switch() {
         local id=$1 prev
+        exec 7>/run/legkyi-snapshot.lock
+        flock -w 120 7 || return 1
+        compatible "$id" || { echo "Unverified data contract. Forward fix required." >&2; return 1; }
         prev="$(readlink "$app/current" 2>/dev/null || true)"
         ln -sfn "$id" "$app/.current.new" || return 1
         mv -T "$app/.current.new" "$app/current" || return 1
@@ -84,7 +110,7 @@ _: {
         fi
         echo "FAILED: $id did not become healthy" >&2
         journalctl -u legkyi.service -n 30 --no-pager -o cat >&2 || true
-        if [ -n "$prev" ] && [ -x "$app/$prev/legkyi" ]; then
+        if [ -n "$prev" ] && compatible "$prev"; then
           ln -sfn "$prev" "$app/.current.new"
           mv -T "$app/.current.new" "$app/current"
           systemctl restart legkyi.service || true
@@ -95,13 +121,13 @@ _: {
             ${notify} -k deploy "🚨 Deploy of $id failed AND rollback to $prev is unhealthy"
           fi
         else
-          ${notify} -k deploy "🚨 Deploy of $id failed and there is no previous build"
+          ${notify} -k deploy "🚨 Deploy of $id failed and no verified compatible fallback exists. Preserve data and fix forward"
         fi
         return 1
       }
     '';
 
-    # user half of the deploy: pick the commit, build it in a separate worktree (never touching the checkout you
+    # user half of the deploy: pick the commit, stream a tracked archive (never touching the checkout you
     # work in), then hand the program to legkyi-install. Any failure is reported to Telegram with its step.
     deploy = pkgs.writeShellApplication {
       name = "legkyi-deploy";
@@ -109,12 +135,11 @@ _: {
       runtimeInputs = with pkgs; [go nodejs_22 curl git openssh bash coreutils gnugrep gnused systemd util-linux];
       text = ''
         src=${lib.escapeShellArg cfg.sourceDir}
-        usage="legkyi-deploy [--latest | --tag TAG | --emergency --ref REF | --binary FILE] [--pull]
+        usage="legkyi-deploy [--latest | --tag TAG | --emergency --ref REF] [--pull]
           --latest            newest Soup.V* tag on origin/main (CI tags green merges)
           --tag TAG           that tag (refused unless it is on origin/main)
           --emergency --ref R a branch or commit not on main (Telegram reminds daily until it is merged)
-          --binary FILE       a program built elsewhere
-          (none)              the checkout in $src as it is, local changes included (--pull: git pull --ff-only first)"
+          (none)              refused, choose a release tag"
         binary="" pull=false latest=false tag="" ref="" emergency=false
         while [ $# -gt 0 ]; do
           case "$1" in
@@ -123,7 +148,7 @@ _: {
             --ref) ref="''${2:?--ref needs a branch or commit}"; shift ;;
             --emergency) emergency=true ;;
             --pull) pull=true ;;
-            --binary) binary="$(realpath "''${2:?--binary needs a file}")"; shift ;;
+            --binary) echo "Use a pinned tag" >&2; exit 2 ;;
             -h|--help) echo "$usage"; exit 0 ;;
             *) echo "unknown option $1" >&2; echo "$usage" >&2; exit 2 ;;
           esac
@@ -131,15 +156,16 @@ _: {
         done
         if [ -n "$ref" ] && ! $emergency; then echo "--ref deploys a commit that is not on main: add --emergency" >&2; exit 2; fi
 
-        if [ "$(id -u)" -eq 0 ] && [ -z "$binary" ]; then
+        if [ "$(id -u)" -eq 0 ]; then
           echo "Run legkyi-deploy as your user (it builds in $src and uses sudo only to install)." >&2
           exit 1
         fi
         as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
-        live() { as_root readlink ${dir}/app/current 2>/dev/null || echo none; }
+        live() { as_root ${pkgs.coreutils}/bin/readlink ${dir}/app/current 2>/dev/null || echo none; }
         step="start" what="the checkout" before=""
         on_exit() {
           local rc=$? now state="nothing changed on the server"
+          if [ -n "''${built_tmp:-}" ] && [ -e "$built_tmp" ]; then rm -f "$built_tmp"; fi
           [ "$rc" -eq 0 ] && return
           if [ -n "$before" ]; then
             now="$(live)"
@@ -150,10 +176,7 @@ _: {
         trap on_exit EXIT
 
         commit="" version=""
-        if [ -n "$binary" ]; then
-          rev="bin-$(sha256sum "$binary" | cut -c1-8)"
-          what="$binary"
-        elif $latest || [ -n "$tag" ] || [ -n "$ref" ]; then
+        if $latest || [ -n "$tag" ] || [ -n "$ref" ]; then
           step="git fetch"
           git -C "$src" fetch -q --tags --force --prune origin
           if $latest; then
@@ -184,47 +207,38 @@ _: {
           else
             rev="$version-$short"
           fi
-          step="build (is another deploy building?)"
-          mkdir -p "$HOME/.cache/legkyi-build"
-          exec 8>"$HOME/.cache/legkyi-build/deploy.lock" # the worktree is shared: one build at a time, held until the install is done
-          flock -n 8 || { echo "another legkyi-deploy is still building" >&2; exit 1; }
-          step="build"
-          wt="$HOME/.cache/legkyi-build/worktree"
-          if [ -e "$wt/.git" ]; then
-            git -C "$wt" checkout -q --detach -f "$commit"
-            git -C "$wt" clean -fdq # keeps ignored files: node_modules, the cloudflared download
-          else
-            rm -rf "$wt"
-            mkdir -p "$(dirname "$wt")"
-            git -C "$src" worktree prune
-            git -C "$src" worktree add -q --detach "$wt" "$commit"
+          step="isolated build"
+          # Reuse the exact bytes reviewed by the operator. The build stamp includes wall time.
+          cache="$HOME/.cache/legkyi-candidates"
+          mkdir -p "$cache"
+          chmod 0700 "$cache"
+          [[ "$version" =~ ^[A-Za-z0-9._-]+$ ]] || exit 2
+          binary="$cache/$commit-$version"
+          if [ ! -f "$binary" ]; then
+            built_tmp="$(mktemp "$cache/.candidate.XXXXXXXX")"
+            # shellcheck disable=SC2024 # stdout belongs to the caller, never root
+            git -C "$src" archive "$commit" | sudo ${lib.getExe builder} "$commit" "$version" >"$built_tmp"
+            chmod 0700 "$built_tmp"
+            mv -T "$built_tmp" "$binary"
           fi
-          echo "== building $what ($commit) in $wt"
-          (cd "$wt" && LEGKYI_VERSION="$version" GOTOOLCHAIN=local bash scripts/build.sh)
-          binary="$wt/dist/legkyi"
+          sha256sum "$binary"
         else
-          step="build"
-          git -C "$src" rev-parse --git-dir >/dev/null
-          if $pull; then git -C "$src" pull --ff-only; fi
-          echo "== building $src"
-          (cd "$src" && GOTOOLCHAIN=local bash scripts/build.sh)
-          binary="$src/dist/legkyi"
-          commit="$(git -C "$src" rev-parse HEAD)"
-          rev="$(git -C "$src" rev-parse --short HEAD)"
-          [ -n "$(git -C "$src" status --porcelain --untracked-files=no)" ] && rev="$rev-dirty"
-          what="the checkout ($rev)"
+          if $pull; then echo "Use --latest for the current approved tag" >&2; fi
+          echo "Choose an approved tag with --tag or --latest" >&2
+          exit 2
         fi
         [ -x "$binary" ] || { echo "not an executable: $binary" >&2; exit 1; }
         id="$(date +%Y%m%d-%H%M%S)-$rev"
 
         before="$(live)"
         step="install (staging check, backups, switch)"
-        as_root ${lib.getExe install} "$binary" "$id" "$commit"
+        as_root ${lib.getExe install} "$id" "$commit" <"$binary"
+        rm -f "$binary"
       '';
     };
 
     # root half of the deploy:
-    #  1. staging check: the new program starts on a copy of the live database (tunnel, updates off) and must
+    #  1. staging check: the new program starts on an empty synthetic database (tunnel, updates off) and must
     #     answer /healthz; it runs any schema change on the copy first
     #  2. backups: a verified copy of the database (deploy-backups/, newest 5) and an off-site R2 snapshot
     #  3. copy in, switch, verify, roll back on failure; keep the newest 5 builds
@@ -233,9 +247,13 @@ _: {
       runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils sqlite util-linux];
       text = ''
         ${activate}
-        binary=$1 id=$2 commit=''${3:-}
+        id=$1 commit=$2
+        [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "A pinned commit is required" >&2; exit 2; }
+        approval="/run/legkyi-approvals/$commit"
+        [ -f "$approval" ] || { echo "Candidate cached. Missing independent approval for $commit" >&2; exit 1; }
 
-        if [ -z "''${LEGKYI_SKIP_STAGING:-}" ] && [ -e ${dir}/reports.db ]; then
+        [[ "$id" =~ ^[0-9][A-Za-z0-9._-]+$ ]] && [ ! -e "$app/$id" ] || exit 2
+        if [ -f "$approval" ]; then
           echo "== staging check"
           # a killed deploy (power loss, SIGKILL) could not delete its copy of the live data: do it now (we hold the lock)
           systemctl stop legkyi-staging.service 2>/dev/null || true
@@ -243,12 +261,17 @@ _: {
           st="$(mktemp -d /var/lib/legkyi-staging.XXXXXX)"
           cleanup() { systemctl stop legkyi-staging.service 2>/dev/null || true; rm -rf "$st"; }
           trap cleanup EXIT
-          sqlite3 ${dir}/reports.db ".backup '$st/reports.db'"
-          install -m 0755 "$binary" "$st/legkyi"
-          chown -R legkyi:legkyi "$st"
+          # The candidate must initialize an empty database using its own migrations.
+          head -c 256M >"$st/legkyi"
+          digest="$(sha256sum <"$st/legkyi" | cut -d' ' -f1)"
+          [ "$digest" = "$(cat "$approval")" ] || { echo "Artifact differs from the approved digest" >&2; exit 1; }
+          chmod 0755 "$st/legkyi"
+          install -d -m 0755 -o root -g root "$app" "$app/$id"
+          install -m 0755 "$st/legkyi" "$app/$id/legkyi"
+          chown -R legkyi-stage:legkyi-stage "$st"
           systemctl reset-failed legkyi-staging.service 2>/dev/null || true
           systemd-run --quiet --unit=legkyi-staging --collect \
-            -p User=legkyi -p Group=legkyi -p WorkingDirectory="$st" -p ProtectSystem=strict -p ReadWritePaths="$st" \
+            -p User=legkyi-stage -p Group=legkyi-stage -p PrivateNetwork=yes -p InaccessiblePaths=${dir} -p WorkingDirectory="$st" -p ProtectSystem=strict -p ReadWritePaths="$st" \
             -p ProtectHome=yes -p PrivateTmp=yes -p NoNewPrivileges=yes -p MemoryMax=1G \
             -E LEGKYI_DATA_DIR="$st" -E HOST=127.0.0.1 -E PORT=${toString (cfg.port + 10000)} \
             -E TUNNEL_ENABLED=0 -E TUNNEL_TOKEN= -E PUBLIC_URL= -E AUTO_UPDATE=0 -E REMINDER_AT=off \
@@ -257,17 +280,24 @@ _: {
           ok=false
           for _ in $(seq 1 45); do
             sleep 2
-            if curl -fsS --max-time 3 http://127.0.0.1:${toString (cfg.port + 10000)}/healthz 2>/dev/null | grep -q '"ok"'; then ok=true; break; fi
+            pid="$(systemctl show -p MainPID --value legkyi-staging.service)"
+            if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && nsenter --net -t "$pid" -- ${pkgs.curl}/bin/curl -fsS --max-time 3 http://127.0.0.1:${toString (cfg.port + 10000)}/healthz 2>/dev/null | grep '"ok"' >/dev/null; then ok=true; break; fi
             systemctl is-active --quiet legkyi-staging.service || break
           done
           if ! $ok; then
             journalctl -u legkyi-staging.service -n 30 --no-pager -o cat >&2 || true
-            ${notify} -k deploy "❌ Deploy of $id stopped: the staging check failed (it does not start on a copy of the live data). Production untouched."
+            ${notify} -k deploy "❌ Deploy of $id stopped: the staging check failed (synthetic startup failed). Production untouched."
             exit 1
           fi
+          systemctl stop legkyi-staging.service
+          [ -f "$st/reports.db" ] && [ ! -L "$st/reports.db" ] || exit 1
+          [ "$(runuser -u legkyi-stage -- ${pkgs.sqlite}/bin/sqlite3 -readonly "$st/reports.db" 'SELECT min_read,min_write FROM data_compat WHERE id=1')" = '1|1' ] || exit 1
+          (cd "$app/$id" && sha256sum legkyi >contract-v1)
           echo "staging: healthy"
           cleanup
           trap - EXIT
+        else
+          exit 1
         fi
 
         echo "== backups"
@@ -288,13 +318,13 @@ _: {
           fi
         fi
 
-        install -d -m 0755 -o root -g root "$app" "$app/$id"
-        install -m 0755 -o root -g root "$binary" "$app/$id/legkyi"
         printf 'commit=%s\nbuilt=%s\n' "$commit" "$(date -Is)" >"$app/$id/BUILD"
+        rm "$approval"
         if ! switch "$id"; then
-          # back on the previous build: drop the failed one, or the next rollback would offer it as "previous"
+          # Preserve the failed candidate for diagnosis. Revoke eligibility for rollback.
+          rm -f "$app/$id/contract-v1"
           live="$(readlink "$app/current")"
-          [ "$live" = "$id" ] || rm -rf "''${app:?}/$id"
+          [ "$live" = "$id" ] || echo "Failed candidate retained for review: $id" >&2
           exit 1
         fi
         # keep the newest 5 builds, never the live one
@@ -307,6 +337,13 @@ _: {
 
     # what the bot needs to offer a deploy (runs as the deploy user every 15 min and on demand): newest tag on main,
     # the live build, what changed in between; reminds daily while the live build is not on main
+    liveCommit = pkgs.writeShellApplication {
+      name = "legkyi-live-commit";
+      runtimeInputs = [pkgs.gnused];
+      text = ''
+        sed -n 's/^commit=//p' ${dir}/app/current/BUILD
+      '';
+    };
     releaseInfo = pkgs.writeShellApplication {
       name = "legkyi-release-info";
       runtimeInputs = with pkgs; [git openssh coreutils gnugrep gnused];
@@ -316,8 +353,8 @@ _: {
         git -C "$src" fetch -q --tags --force --prune origin
         latest="$(git -C "$src" tag -l 'Soup.V*' --merged origin/main --sort=-v:refname | head -n1)"
         latest_commit=""; [ -n "$latest" ] && latest_commit="$(git -C "$src" rev-parse "refs/tags/$latest^{commit}")"
-        live="$(sudo -n readlink ${dir}/app/current 2>/dev/null || true)"
-        live_commit="$(sudo -n sed -n 's/^commit=//p' "${dir}/app/$live/BUILD" 2>/dev/null || true)"
+        live="$(sudo -n ${pkgs.coreutils}/bin/readlink ${dir}/app/current 2>/dev/null || true)"
+        live_commit="$(sudo -n ${lib.getExe liveCommit} 2>/dev/null || true)"
         if [ -z "$live_commit" ]; then # builds from before BUILD files: the commit is the last hex part of the id
           h="$(grep -oE '[0-9a-f]{7,40}' <<<"''${live%-dirty}" | tail -n1 || true)"
           [ -n "$h" ] && live_commit="$(git -C "$src" rev-parse --verify -q "$h^{commit}" || true)"
@@ -367,7 +404,7 @@ _: {
 
     rollback = pkgs.writeShellApplication {
       name = "legkyi-rollback";
-      runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils util-linux];
+      runtimeInputs = with pkgs; [coreutils curl gnugrep systemd findutils util-linux sqlite];
       text = ''
         if [ "$(id -u)" -ne 0 ]; then exec sudo "$0" "$@"; fi
         ${activate}
@@ -412,7 +449,7 @@ _: {
       deployUser = lib.mkOption {
         type = lib.types.str;
         default = vars.username;
-        description = "Owner of sourceDir: builds run as this user (it needs passwordless sudo for the install half).";
+        description = "Owner of sourceDir. Build scripts run as a transient user.";
       };
       port = lib.mkOption {
         type = lib.types.port;
@@ -425,6 +462,22 @@ _: {
       # Telegram alert credentials live in the app's .env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
       services.telegram-notify.envFile = lib.mkDefault "${dir}/.env";
 
+      security.sudo.extraRules = [
+        {
+          users = [cfg.deployUser];
+          commands = map (command: {
+            inherit command;
+            options = ["NOPASSWD"];
+          }) [
+            (lib.getExe builder)
+            (lib.getExe install)
+            (lib.getExe liveCommit)
+            "${pkgs.coreutils}/bin/readlink ${dir}/app/current"
+            notify
+          ];
+        }
+      ];
+
       users = {
         users.legkyi = {
           isSystemUser = true;
@@ -433,9 +486,15 @@ _: {
           description = "Легкий звіт service";
         };
         groups.legkyi = {};
+        groups.legkyi-stage = {};
+        users.legkyi-stage = {
+          isSystemUser = true;
+          group = "legkyi-stage";
+        };
       };
 
       environment.systemPackages = [
+        builder
         deploy
         rollback
         builds
@@ -461,6 +520,7 @@ _: {
 
       systemd = {
         tmpfiles.rules = [
+          "d /run/legkyi-approvals 0700 root root - -"
           "d ${dir} 0700 legkyi legkyi - -"
           "d ${dir}/app 0755 root root - -"
           "R! /var/lib/legkyi-staging.* - - - - -" # at boot: a staging copy of the live data left by a crash
